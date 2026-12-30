@@ -244,32 +244,34 @@ fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
     let part = burl.app.progress(s)
     let shown = v.spring("fill", part ?? 0.0, motion.REFLOW)
     v.col("scan", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 26.0 }) { mut v =>
-        let side: f32 = 300.0
-        v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-            v.canvas("c", ui.Size.new(side, side)) { mut c, _ =>
-                let st = burl.rings.Stage.fit(side, side)
-                let mid = ui.canvas.Pt.new(st.cx, st.cy)
-                for i in 0..burl.rings.DEPTH {
-                    let r0 = st.edge(i.to_f32()) + 1.5
-                    let w = st.edge(i.to_f32() + 1.0) - 1.5 - r0
-                    let r = r0 + w * 0.5
-                    c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
-                    if part is .Some(_) {
-                        let f = burl.rings.filled(shown, i)
-                        if f > 0.001 { c.arc(mid, r, burl.rings.radians(0.0), burl.rings.radians(f), ui.canvas.StrokeStyle { width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12) }) }
-                        continue
+        if s.rings.len() > 0 { dial(s, mut v) } else {
+            let side: f32 = 300.0
+            v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+                v.canvas("c", ui.Size.new(side, side)) { mut c, _ =>
+                    let st = burl.rings.Stage.fit(side, side)
+                    let mid = ui.canvas.Pt.new(st.cx, st.cy)
+                    for i in 0..burl.rings.DEPTH {
+                        let r0 = st.edge(i.to_f32()) + 1.5
+                        let w = st.edge(i.to_f32() + 1.0) - 1.5 - r0
+                        let r = r0 + w * 0.5
+                        c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
+                        if part is .Some(_) {
+                            let f = burl.rings.filled(shown, i)
+                            if f > 0.001 { c.arc(mid, r, burl.rings.radians(0.0), burl.rings.radians(f), ui.canvas.StrokeStyle { width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12) }) }
+                            continue
+                        }
+                        // Nothing to measure against, so the bars just circle.
+                        let way: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+                        let start = i.to_f32() * 1.7
+                        c.arc(mid, r, start, start + 1.1 + i.to_f32() * 0.45, ui.canvas.StrokeStyle {
+                            width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12)
+                            drift: .Spin { rad_per_s: way * (1.5 - i.to_f32() * 0.17) }
+                        })
                     }
-                    // Nothing to measure against, so the bars just circle.
-                    let way: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
-                    let start = i.to_f32() * 1.7
-                    c.arc(mid, r, start, start + 1.1 + i.to_f32() * 0.45, ui.canvas.StrokeStyle {
-                        width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12)
-                        drift: .Spin { rad_per_s: way * (1.5 - i.to_f32() * 0.17) }
-                    })
                 }
-            }
-            v.col("t", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.text("b", burl.text.size(s.live.bytes), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
+                v.col("t", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("b", burl.text.size(s.live.bytes), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
+                }
             }
         }
         v.col("words", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
@@ -277,9 +279,59 @@ fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
             let title = if s.stop { "Stopping…" } else if s.scanning == "/" { "Scanning this computer" } else { "Scanning ${burl.tree.leaf(s.scanning)}" }
             v.text("p", fit(mut v, title, f, s.w - 120.0), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
             v.text("n", "${burl.text.count(s.live.files)} files in ${burl.text.count(s.live.dirs)} folders", centred(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+            if s.rings.len() == 0 && !s.stop {
+                let line = if s.reading.len() > 0 { "Reading ${s.reading}" } else { " " }
+                v.text("r", fit(mut v, line, font(13.0, ui.FACE_REGULAR), 420.0), centred(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
+            }
         }
         if !s.stop { v.button_styled("stop", "Stop", quiet(mut v, s.skin), .Stop) }
     }
+}
+
+/// One ring for each of the biggest folders, filling as Burl reads it, with its name beside it. The
+/// biggest is on the outside, and each has the colour it will have on the map.
+fn dial(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let n = s.rings.len()
+    let side: f32 = 300.0
+    let parts: Vec<f32> = []
+    for i in 0..n { parts.push(v.spring("ring$i", burl.app.ring_part(s, s.rings[i]), motion.REFLOW)) }
+    v.row("dial", ui.Box { w: .Hug, align: .Center, gap: 40.0 }) { mut v =>
+        v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.canvas("c", ui.Size.new(side, side)) { mut c, _ =>
+                let st = burl.rings.Stage.fit(side, side, std.num.max<u64>(n, 3).to_f32())
+                let mid = ui.canvas.Pt.new(st.cx, st.cy)
+                for i in 0..n {
+                    let d = (n - 1 - i).to_f32()
+                    let r0 = st.edge(d) + 1.5
+                    let w = st.edge(d + 1.0) - 1.5 - r0
+                    c.arc(mid, r0 + w * 0.5, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
+                    if parts[i] > 0.001 {
+                        c.arc(mid, r0 + w * 0.5, burl.rings.radians(0.0), burl.rings.radians(ui.clamp01(parts[i])), ui.canvas.StrokeStyle { width: w, ink: ring_colour(s, i) })
+                    }
+                }
+            }
+            v.col("t", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("b", burl.text.size(s.live.bytes), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
+            }
+        }
+        v.col("names", ui.Box { w: .Fixed(230.0), gap: 13.0 }) { mut v =>
+            for i in 0..n {
+                let part = burl.app.ring_part(s, s.rings[i])
+                v.row("n$i", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    dot(mut v, ring_colour(s, i), 10.0)
+                    let f = font(14.0, ui.FACE_MEDIUM)
+                    v.text("t", fit(mut v, s.rings[i].name, f, 150.0), ink(mut v, if part > 0.0 { s.skin.birch() } else { s.skin.faint() }, 14.0, ui.FACE_MEDIUM))
+                    v.space()
+                    let num = v.style(ui.Style { color: .Some(s.skin.soft()), font: ui.Font { tabular_digits: true, ..font(13.0, ui.FACE_REGULAR) } })
+                    v.text("p", "${(part * 100.0).to_u64()}%", num)
+                }
+            }
+        }
+    }
+}
+
+fn ring_colour(s: burl.app.State, i: u64) -> ui.Color {
+    match s.rings[i].rank { .Some(k) => s.skin.hue(k), .None => s.skin.rest() }
 }
 
 // Map ---------------------------------------------------------------------------------------------

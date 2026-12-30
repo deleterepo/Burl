@@ -123,6 +123,16 @@ pub struct Live { pub files: u64 = 0, pub dirs: u64 = 0, pub bytes: u64 = 0 }
 @derive(Copy, Eq, Show)
 pub struct Goal { pub items: u64 = 0, pub bytes: u64 = 0 }
 
+/// One ring of the scan: a folder directly in the scanned place, or everything else in it.
+@derive(Eq, Show)
+pub struct Ring {
+    pub name: str
+    /// Its place by size on the map, so it has the same colour there. `None` is everything else.
+    pub rank: Option<u64> = .None
+    pub goal: Goal = Goal {}
+    pub found: Goal = Goal {}
+}
+
 pub struct State {
     pub w: f32 = 1180.0
     pub h: f32 = 760.0
@@ -155,6 +165,10 @@ pub struct State {
     pub stop: bool = false
     pub live: Live = Live {}
     pub goal: Goal = Goal {}
+    /// The biggest folders last time, largest first. Empty when the place hasn't been scanned before.
+    pub rings: Vec<Ring> = []
+    /// The folder being read, shown when there are no rings to say so.
+    pub reading: str = ""
     /// Every folder has been read, and Burl is working out what to show.
     pub walked: bool = false
     /// Whether `tree` and `survey` hold a finished scan.
@@ -305,6 +319,8 @@ fn begin(mut s: State, path: str) {
     s.stop = false
     s.live = Live {}
     s.goal = Goal {}
+    s.rings.clear()
+    s.reading = ""
     s.walked = false
     s.jobs.push(.Scan(p))
 }
@@ -314,9 +330,24 @@ fn share(n: u64, of: u64) -> f32 { ui.clamp01((n.to_f64() / of.to_f64()).to_f32(
 /// How far along the scan is, from 0 to 1, or `None` when there's nothing to measure it against.
 pub fn progress(s: State) -> Option<f32> {
     if s.goal.items == 0 && s.goal.bytes == 0 { return .None }
-    if s.walked { return .Some(1.0) }
+    .Some(part(s, Goal { items: s.live.files + s.live.dirs, bytes: s.live.bytes }, s.goal))
+}
+
+/// How full one ring is, from 0 to 1.
+pub fn ring_part(s: State, r: Ring) -> f32 { part(s, r.found, r.goal) }
+
+fn part(s: State, found: Goal, goal: Goal) -> f32 {
+    if s.walked { return 1.0 }
     // Items track the time a scan takes better than bytes: one huge file is read in an instant.
-    .Some(if s.goal.items > 0 { share(s.live.files + s.live.dirs, s.goal.items) } else { share(s.live.bytes, s.goal.bytes) })
+    if goal.items > 0 { share(found.items, goal.items) } else if goal.bytes > 0 { share(found.bytes, goal.bytes) } else { 0.0 }
+}
+
+/// Where `path` is, in at most two steps from `root`.
+pub fn near(path: str, root: str) -> str {
+    if path.len() <= root.len() || !path.starts_with(root) { return "" }
+    let below = path[root.len()..path.len()].clone()
+    let steps: Vec<str> = [p.clone() for p in below.split("/") if p.len() > 0]
+    if steps.len() == 0 { "" } else if steps.len() == 1 { steps[0].clone() } else { "${steps[0]} › ${steps[1]}" }
 }
 
 fn close(mut s: State) {

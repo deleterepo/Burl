@@ -4,3 +4,5 @@ Burl uses only the files that walk the disk and build the tree. Anything changed
 listed here:
 
 - `support.blood` gathers the few helpers these files need from `fmt.blood` and `report.blood`
+- `scan.blood` and `scan/walk.blood` can also count what's found in a few chosen folders
+  (`SlowProgress.watch`), for the scan's rings

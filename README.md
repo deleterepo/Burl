@@ -50,6 +50,10 @@ On macOS, give Burl Full Disk Access in System Settings, under Privacy & Securit
 | Press Ctrl+Z or ⌘Z | Undo the last move to the Trash |
 | Press Ctrl+R or ⌘R | Scan again |
 
+## While it scans
+
+Each ring is one of the five biggest folders in the place you're scanning, with the biggest on the outside, and one more for everything else. It fills as Burl reads that folder, in the colour the folder has on the map. The first time you scan somewhere, Burl doesn't know the sizes yet, so the rings turn and it says which folder it's reading. A first scan of the whole computer fills them against the disk's used space instead.
+
 ## Cores
 
 A scan uses every core unless you choose fewer on the start screen. That's also the recommendation: the scan ends sooner and takes about the same total work. On a 4-core Linux machine with 229,000 items and an empty file cache:
@@ -65,7 +69,7 @@ Choose fewer if you want the rest of the computer to stay responsive during a bi
 
 ## What it keeps
 
-Burl writes one small list per scanned disk or folder, at most once a day: the path and size of everything over 1 MB, and how many items there were. It keeps the last six. **Grew** compares with them, and the rings use the newest to show how far along a scan is. They stay on your computer, in `~/Library/Application Support/Burl` on macOS or `~/.local/share/burl` on Linux. Delete the folder whenever you like.
+Burl writes one small list per scanned disk or folder, at most once a day: the path and size of everything over 1 MB, and how many items there were in all and in the five biggest folders. It keeps the last six. **Grew** compares with them, and the newest tells the scan how full to draw each folder's ring. They stay on your computer, in `~/Library/Application Support/Burl` on macOS or `~/.local/share/burl` on Linux. Delete the folder whenever you like.
 
 ## Limits
 

@@ -421,11 +421,18 @@ pub struct WorkerActiveSlot {
     path: std.bytes.Bytes,
     entered_ns: u64,
     active: bool,
+    /// Files and folders, and bytes, this worker found under each watched folder. The last place
+    /// is for everything else.
+    items: [u64; 6],
+    bytes: [u64; 6],
 }
+
+/// How many folders [[SlowProgress.watch]] can follow.
+pub const WATCH_MAX: u64 = 5u64
 
 priv fn mk_worker_slot(prealloc: bool) -> std.sync.Mutex<WorkerActiveSlot> {
     let p: std.bytes.Bytes = if prealloc { std.bytes.Bytes.with_capacity(SLOW_SLOT_CAP) } else { std.bytes.Bytes.new() }
-    std.sync.Mutex.new<WorkerActiveSlot>(WorkerActiveSlot { path: p, entered_ns: 0u64, active: false })
+    std.sync.Mutex.new<WorkerActiveSlot>(WorkerActiveSlot { path: p, entered_ns: 0u64, active: false, items: [0u64; 6], bytes: [0u64; 6] })
 }
 
 pub struct SlowQuad {
@@ -464,6 +471,8 @@ pub struct SlowCfg { enabled: bool, workers: u64, start_ns: u64, interval_ns: u6
 /// Structurally linear via its atomic/mutex fields and `Portable + Shareable` across `fork`.
 pub struct SlowProgress {
     cfg: SlowCfg,
+    /// Names of the folders directly in the root that are counted separately.
+    watched: Vec<str>,
     next_report_ns: std.sync.Atomic<u64>,
     scanned_files: std.sync.Atomic<u64>,
     scanned_dirs: std.sync.Atomic<u64>,
@@ -496,6 +505,7 @@ pub fn SlowProgress.new(workers: u64, start_ns: u64, interval_ns: u64, enabled: 
     let w: u64 = if workers > walk.MAX_WORKERS { walk.MAX_WORKERS } else { workers }
     SlowProgress {
         cfg: SlowCfg { enabled, workers: w, start_ns, interval_ns },
+        watched: [],
         next_report_ns: std.sync.Atomic.new<u64>(start_ns + interval_ns),
         scanned_files: std.sync.Atomic.new<u64>(0u64),
         scanned_dirs: std.sync.Atomic.new<u64>(0u64),
@@ -515,7 +525,7 @@ pub fn SlowProgress.new(workers: u64, start_ns: u64, interval_ns: u64, enabled: 
 
 pub fn SlowProgress.close(move prog: SlowProgress) {
     let SlowProgress {
-        cfg: _, next_report_ns, scanned_files, scanned_dirs, scanned_bytes, cancelled, finished,
+        cfg: _, watched: _, next_report_ns, scanned_files, scanned_dirs, scanned_bytes, cancelled, finished,
         q0, q1, q2, q3, q4, q5, q6, q7,
     } = move prog
     let _ = std.sync.Atomic.into_inner<u64>(move next_report_ns)
@@ -535,6 +545,37 @@ pub fn SlowProgress.add_dir(prog: SlowProgress, files: u64, bytes: u64) {
         if bytes > 0u64 { let _ = prog.scanned_bytes.fetch_add(bytes, std.sync.Ordering.Relaxed) }
         let _ = prog.scanned_dirs.fetch_add(1u64, std.sync.Ordering.Relaxed)
     }
+}
+
+/// Follows up to [[WATCH_MAX]] folders directly in the root, by name. Call it before the scan starts.
+pub fn SlowProgress.watch(mut prog: SlowProgress, names: Vec<str>) {
+    prog.watched.clear()
+    for n in names { if prog.watched.len() < WATCH_MAX { prog.watched.push(n.clone()) } }
+}
+
+/// Like [[SlowProgress.add_dir]], and also counts the directory towards the watched folder it is in.
+/// `rel` is its path from the root.
+pub fn SlowProgress.add_dir_at(prog: SlowProgress, worker_idx: u64, rel: [u8], files: u64, bytes: u64) {
+    prog.add_dir(files, bytes)
+    if !prog.cfg.enabled || prog.watched.len() == 0u64 || worker_idx >= prog.cfg.workers { return }
+    let n: u64 = 0u64
+    while n < rel.len && rel[n] != '/' { n += 1u64 }
+    let at: u64 = WATCH_MAX
+    for i in 0..prog.watched.len() { if std.bytes.eq(prog.watched[i], rel[0u64..n]) { at = i; break } }
+    slow_slot(prog, worker_idx).with(|mut sl: WorkerActiveSlot| {
+        sl.items[at] += files + 1u64
+        sl.bytes[at] += bytes
+    })
+}
+
+/// Items and bytes found so far under watched folder `at`, or [[WATCH_MAX]] for everything else.
+pub fn SlowProgress.found_in(prog: SlowProgress, at: u64) -> (u64, u64) {
+    let items: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0..prog.cfg.workers {
+        slow_slot(prog, i).with(|mut sl: WorkerActiveSlot| { items += sl.items[at]; bytes += sl.bytes[at] })
+    }
+    (items, bytes)
 }
 
 /// Live `(files, dirs, disk bytes)` counted so far by the running scan.

@@ -146,7 +146,9 @@ fn prepare(mut s: burl.app.State, job: burl.app.Job) -> Work needs { std.sys.Fs 
             let real = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
             // On a Mac `/` holds only macOS, and a scan won't cross to the volume with everything else.
             let root = if s.mac && real == "/" { burl.trash.MAC_DATA } else { real.clone() }
-            s.goal = burl.past.expected(s.data, root)
+            let (goal, rings) = burl.past.expected(s.data, root)
+            s.goal = goal
+            s.rings = move rings
             // Never scanned before, but the disk knows how full it is.
             if s.goal == (burl.app.Goal {}) && real == "/" {
                 for d in s.disks { if d.path == "/" { s.goal = burl.app.Goal { bytes: d.used } } }
@@ -219,6 +221,7 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
     let prog = bdu.SlowProgress.new(plan.workers, start, bdu.SLOW_SCAN_INTERVAL_NS, true)
     // A new one calls itself finished until it's readied.
     prog.restart(start)
+    if job is .Scan(_) { prog.watch([r.name.clone() for r in s.rings if r.rank is .Some(_)]) }
     let done = std.sync.WaitFlag.new()
     let home = s.home.clone()
     let uid = s.uid.clone()
@@ -235,7 +238,18 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
             if !turn(mut r, mut s) { open = false; break }
             let (files, dirs, bytes) = prog.live()
             s.live = burl.app.Live { files, dirs, bytes }
-            s.walked = job is .Scan(_) && prog.is_finished()
+            if job is .Scan(root) {
+                s.walked = prog.is_finished()
+                for i in 0..s.rings.len() {
+                    let (items, bytes) = prog.found_in(if s.rings[i].rank is .Some(_) { i } else { bdu.WATCH_MAX })
+                    s.rings[i].found = burl.app.Goal { items, bytes }
+                }
+                let path = std.bytes.Bytes.new()
+                if s.rings.len() == 0 && prog.oldest_active(mut path) is .Some(_) {
+                    let at = burl.app.near(std.path.OsPath.from_bytes(path.view_of()).to_str_lossy(), root)
+                    if at.len() > 0 { s.reading = at }
+                }
+            }
             if s.clip is .Some(_) { flush_clip(mut r, mut s) }
             if s.stop && job is .Scan(_) || s.halt && job is .Compare { .. } { prog.cancel() }
         }

@@ -9,6 +9,7 @@ pub struct Grown { pub node: u32, pub by: u64, pub fresh: bool }
 
 const HEAD: str = "burl sizes 1"
 const ITEMS: str = "items "
+const TOP: str = "top "
 /// Smaller things aren't written down.
 const FLOOR: u64 = 1_000_000
 const LEAST: u64 = 5_000_000
@@ -61,19 +62,73 @@ pub fn parse(text: str, when_s: u64) -> Option<Past> {
     .Some(Past { when_s, total, sizes })
 }
 
-/// How much the newest scan of `root` found, to measure the next one against. Older records don't
-/// say how many items there were.
-pub fn expected(dir: str, root: str) -> burl.app.Goal needs { std.sys.Fs } {
+/// How much the newest scan of `root` found, and its biggest folders, to measure the next one
+/// against. Older records only know the folders' sizes, not how many items are in them.
+pub fn expected(dir: str, root: str) -> (burl.app.Goal, Vec<burl.app.Ring>) needs { std.sys.Fs } {
     let all = times(dir, root)
-    if all.len() == 0 { return burl.app.Goal {} }
-    let text = std.sys.Fs.read_text("$dir/${prefix(root)}${all[0]}.txt") catch { _ => return burl.app.Goal {} }
-    // The rest is every big file's size, which isn't needed here.
-    let head = text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))].clone()
-    let lines = head.split("\n")
-    if lines.len() < 3 || lines[0] != HEAD { return burl.app.Goal {} }
-    let bytes = std.num.parse_u64(lines[1].trim()) ?? 0
-    let items = if lines[2].starts_with(ITEMS) { std.num.parse_u64(lines[2][ITEMS.len()..lines[2].len()]) ?? 0 } else { 0 }
-    burl.app.Goal { items, bytes }
+    if all.len() == 0 { return (burl.app.Goal {}, []) }
+    let text = std.sys.Fs.read_text("$dir/${prefix(root)}${all[0]}.txt") catch { _ => return (burl.app.Goal {}, []) }
+    let lines = text.split("\n")
+    if lines.len() < 3 || lines[0] != HEAD { return (burl.app.Goal {}, []) }
+    let goal = burl.app.Goal { bytes: std.num.parse_u64(lines[1].trim()) ?? 0 }
+    let rings: Vec<burl.app.Ring> = []
+    if lines[2].starts_with(ITEMS) {
+        goal.items = std.num.parse_u64(lines[2][ITEMS.len()..lines[2].len()]) ?? 0
+        for i in 3..lines.len() {
+            if !lines[i].starts_with(TOP) { break }
+            // `top <items> <bytes> <rank> <name>`, and a name can hold spaces.
+            let cols = lines[i].split(" ")
+            if cols.len() < 5 { continue }
+            let from = TOP.len() + cols[1].len() + cols[2].len() + cols[3].len() + 3
+            let g = burl.app.Goal { items: std.num.parse_u64(cols[1]) ?? 0, bytes: std.num.parse_u64(cols[2]) ?? 0 }
+            rings.push(burl.app.Ring { name: lines[i][from..lines[i].len()].clone(), rank: .Some(std.num.parse_u64(cols[3]) ?? 0), goal: g })
+        }
+    }
+    let counted = rings.len() > 0
+    if !counted {
+        let rank: u64 = 0
+        for i in 2..lines.len() {
+            let tab = lines[i].find("\t/") ?? { continue }
+            let path = lines[i][(tab + 1)..lines[i].len()].clone()
+            if path[1..path.len()].contains("/") { continue }
+            // Only a folder has something written under it.
+            if i + 1 < lines.len() && lines[i + 1].contains("\t$path/") {
+                rings.push(burl.app.Ring { name: path[1..path.len()].clone(), rank: .Some(rank), goal: burl.app.Goal { bytes: std.num.parse_u64(lines[i][0..tab]) ?? 0 } })
+                if rings.len() == bdu.WATCH_MAX { break }
+            }
+            rank += 1
+        }
+    }
+    if rings.len() == 0 { return (goal, rings) }
+    // Rings that only know sizes are all measured by size.
+    let rest = if counted { goal } else { burl.app.Goal { bytes: goal.bytes } }
+    for r in rings { rest = burl.app.Goal { items: rest.items.saturating_sub(r.goal.items), bytes: rest.bytes.saturating_sub(r.goal.bytes) } }
+    if rest.items > 0 || (!counted && rest.bytes > 0) { rings.push(burl.app.Ring { name: "Everything else", goal: rest }) }
+    (goal, rings)
+}
+
+/// The biggest folders directly in the root, counted the way a running scan counts.
+fn tops(t: bdu.Tree) -> str {
+    // Which folder in the root each item is under. A folder always comes before what's in it.
+    let n = t.nodes.len()
+    let under: Vec<u32> = Vec.filled(n, 0)
+    let items: Map<u64, u64> = Map.new()
+    let kids = burl.tree.kids(t, bdu.ROOT_ID)
+    let chosen: Vec<u64> = []
+    for i in 0..kids.len() {
+        let name = t.name_of(kids[i])
+        if chosen.len() < bdu.WATCH_MAX && t.is_dir(kids[i]) && !name.contains("\n") && !name.contains("\t") { chosen.push(i); items.insert(kids[i].raw.to_u64(), 0) }
+    }
+    for i in 1..n {
+        let nd = t.nodes[i]
+        let top = if nd.parent == bdu.ROOT_ID { i.to_u32() } else { under[nd.parent.raw.to_u64()] }
+        under[i] = top
+        if !(nd.flags.kind() is .File | .Dir) { continue }
+        if items.lookup(top.to_u64()) is .Some(c) { items.insert(top.to_u64(), c + 1) }
+    }
+    let out = ""
+    for i in chosen { out.push("$TOP${items.lookup(kids[i].raw.to_u64()) ?? 0} ${t.bytes_of(kids[i], false)} $i ${t.name_of(kids[i])}\n") }
+    out
 }
 
 /// Writes this scan down, unless there's a record from the same sitting already.
@@ -81,7 +136,7 @@ pub fn save(dir: str, t: bdu.Tree, now_s: u64) needs { std.sys.Fs } fails { std.
     let all = times(dir, t.root_path)
     if all.len() > 0 && now_s < all[0] + APART { return }
     let b = ""
-    b.push("$HEAD\n${t.bytes_of(bdu.ROOT_ID, false)}\t\n$ITEMS${t.file_count + t.dir_count}\n")
+    b.push("$HEAD\n${t.bytes_of(bdu.ROOT_ID, false)}\t\n$ITEMS${t.file_count + t.dir_count}\n${tops(t)}")
     write_down(t, bdu.ROOT_ID, "", mut b)
     std.sys.Fs.make_dir_all(dir)?
     let pre = prefix(t.root_path)

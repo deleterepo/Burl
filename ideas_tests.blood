@@ -65,8 +65,14 @@ test "what grew names the folder that explains it, and survives a second look" {
         assert burl.past.load(data, root, day * 10) is .None
         burl.past.save(data, scan(root), day * 10)?
         // It also says what the next scan should expect: two files in four folders.
-        assert burl.past.expected(data, root).items == 6
-        assert burl.past.expected(data, "/elsewhere") == burl.app.Goal {}
+        let (goal, rings) = burl.past.expected(data, root)
+        assert goal.items == 6
+        assert rings.len() == 3
+        assert rings[0].name == "work" && rings[0].rank == .Some(0) && rings[0].goal.items == 4
+        assert rings[1].name == "many" && rings[1].goal.items == 1
+        assert rings[2].name == "Everything else" && rings[2].rank is .None && rings[2].goal.items == 1
+        let (none, no_rings) = burl.past.expected(data, "/elsewhere")
+        assert none == burl.app.Goal {} && no_rings.len() == 0
         // Looking again the same evening doesn't replace the record.
         burl.past.save(data, scan(root), day * 10 + 60)?
         assert std.sys.Fs.list(data)?.len() == 1
@@ -191,5 +197,45 @@ test "a scan's rings fill with its progress" {
         assert burl.rings.filled(0.0, i) == 0.0
         assert burl.rings.filled(1.0, i) > 0.999
         if i > 0 { assert burl.rings.filled(0.5, i) <= burl.rings.filled(0.5, i - 1) }
+    }
+}
+
+test "a record from before items were counted still gives each big folder a ring" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let data = std.os.temp_dir("/tmp", "burl_old")?
+        defer { std.sys.Fs.remove_tree(data) catch { std.sys.IoError { .. } => {} } }
+        // The first kind said nothing about items, and the second only how many there were in all.
+        for total in ["", "items 40\n"] {
+            std.sys.write_text("$data/${burl.past.prefix("/x")}100.txt", "burl sizes 1\n1000\t\n${total}600\t/Big one\n600\t/Big one/a\n300\t/film.mov\n50\t/Small\n50\t/Small/b\n")?
+            let (goal, rings) = burl.past.expected(data, "/x")
+            assert goal.bytes == 1000 && goal.items == (if total.len() > 0 { 40 } else { 0 })
+            assert rings.len() == 3 && rings[0].name == "Big one" && rings[1].name == "Small" && rings[2].name == "Everything else"
+            // The film comes second on the map, so the small folder keeps third place's colour.
+            assert rings[1].rank == .Some(2)
+            assert rings[2].goal == burl.app.Goal { bytes: 350 }
+        }
+    }
+}
+
+test "a scan counts what it finds in each watched folder" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_watch")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        for d in ["a/deep/er", "ab", "c"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        for f in ["a/1", "a/deep/2", "a/deep/er/3", "ab/4", "c/5", "6"] { std.sys.write_text("$root/$f", "x")? }
+        let plan = walk.compute_fd_plan_reserved(4, 48)
+        let prog = bdu.SlowProgress.new(plan.workers, 0, bdu.SLOW_SCAN_INTERVAL_NS, true)
+        prog.watch(["a", "c"])
+        let done = std.sync.WaitFlag.new()
+        let _ = bdu.run_tree_scan_bg<bdu.NoOpenHook>(root, bdu.ScanOpts.default(), 0, plan, prog, bdu.NoOpenHook {}, done)
+        let (a, _) = prog.found_in(0)
+        let (c, _) = prog.found_in(1)
+        let (rest, _) = prog.found_in(bdu.WATCH_MAX)
+        std.sync.WaitFlag.close(move done)
+        bdu.SlowProgress.close(move prog)
+        // Three files and three folders; one of each; then `ab`, its file, `6` and the root itself.
+        assert (a, c, rest) == (6, 2, 4)
+        assert burl.app.near("/r/a/b/c", "/r") == "a › b"
+        assert burl.app.near("/r", "/r") == ""
     }
 }

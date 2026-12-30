@@ -497,7 +497,7 @@ pub fn peel_root_chain_into<S: WalkSink, H: OpenHook + ?Discard>(
                     }
                 }
                 sink.end_dir(job, sub_count.to_u32(), first_tk)
-                SlowProgress.add_dir(prog, dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
+                SlowProgress.add_dir_at(prog, 0u64, job.path_cstr.view_range(job.rel_off.to_u64(), fl), dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
                 if sub_count == 0u64 {
                     std.os.DirFd.close_quiet(move dir)
                     break
@@ -578,7 +578,7 @@ pub fn run_walk_worker_with_scratch<S: WalkSink, H: OpenHook + ?Discard>(
                     }
                 }
                 sink.end_dir(job, sub_count.to_u32(), first_tk)
-                SlowProgress.add_dir(prog, dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
+                SlowProgress.add_dir_at(prog, worker_idx, job.path_cstr.view_range(job.rel_off.to_u64(), fl), dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
                 let (stop_now, next_act) = w.dispatch_children(sh, job.depth, move dir, mut ws.child_jobs)
                 if stop_now { break move next_act }
                 continue(move next_act)
