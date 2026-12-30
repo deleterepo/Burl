@@ -33,7 +33,7 @@ pub struct Survey {
 
 pub const BIGGEST: u64 = 150
 const WIN_FLOOR: u64 = 5_000_000
-const SIX_MONTHS: u64 = 15_552_000
+pub const SIX_MONTHS: u64 = 15_552_000
 
 pub fn take(t: bdu.Tree, now_s: u64) -> Survey {
     let n = t.nodes.len()

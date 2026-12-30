@@ -50,6 +50,15 @@ On macOS, give Burl Full Disk Access in System Settings, under Privacy & Securit
 | Press Ctrl+Z or ⌘Z | Undo the last move to the Trash |
 | Press Ctrl+R or ⌘R | Scan again |
 
+## Clean up
+
+**Clean up…** on the start screen looks in the places where clutter is known to collect, which takes a few seconds, and sorts what it finds:
+
+- **Safe to clean** is ticked for you: app caches, logs, Xcode build output, and packages from npm, Gradle and Cargo. Apps make or fetch these again.
+- **Worth a look** isn't ticked: tools and models that you may have to install again, Xcode's device files and archives, installers and old files in Downloads, and anything that belongs to an app that's open.
+
+Like everything else, it goes to the Trash after you confirm, and Undo puts it back. Burl leaves out macOS's own caches, simulators, virtual machines, Docker and downloaded AI models, because removing those by hand can break something. For leftovers inside your projects, such as `node_modules`, scan a folder and open **Quick wins**.
+
 ## While it scans
 
 Each ring is one of the five biggest folders in the place you're scanning, with the biggest on the outside, and one more for everything else. It fills as Burl reads that folder, in the colour the folder has on the map. The first time you scan somewhere, Burl doesn't know the sizes yet, so the rings turn and it says which folder it's reading. A first scan of the whole computer fills them against the disk's used space instead.

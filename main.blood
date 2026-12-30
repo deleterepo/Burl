@@ -1,7 +1,7 @@
 /// The window loop, and the background work it starts.
 namespace burl
 
-struct Item { raw: std.bytes.Bytes, node: u32, bytes: u64, dir: bool, name: str }
+struct Item { raw: std.bytes.Bytes, node: u32, bytes: u64, dir: bool, name: str, used_by: str = "" }
 
 enum Work {
     Scan(str)
@@ -13,6 +13,7 @@ enum Work {
     Save { file: str, text: str }
     Disks
     Skin
+    LookClean
 }
 
 /// Opens a Quick Look preview and brings it to the front: macOS leaves it behind Burl otherwise.
@@ -38,6 +39,7 @@ enum Done {
     Returned { nodes: Vec<u32>, left: Vec<burl.trash.Moved>, why: str }
     Disks { disks: Vec<burl.disks.Disk>, system: burl.theme.Skin }
     Skin(burl.theme.Skin)
+    Looked(burl.clean.Looked)
     Nothing
     Failed { why: str }
 }
@@ -68,6 +70,8 @@ fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s:
             let (tree, sc) = bdu.run_tree_scan_bg<bdu.NoOpenHook>(path, opts, start_ns, plan, prog, bdu.NoOpenHook {}, done)
             let whole = !sc.is_active()
             let survey = burl.survey.take(tree, now_s)
+            // Only suggest what this person can move: some caches belong to the system.
+            survey.wins = [w for w in survey.wins if movable(tree, w.node, home)]
             let grown: Vec<burl.past.Grown> = []
             let then_s: u64 = 0
             let then_bytes: u64 = 0
@@ -87,7 +91,13 @@ fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s:
         .Trash(items) => {
             let moved: Vec<burl.trash.Moved> = []
             let failed: Vec<str> = []
+            // An app may have been opened since Burl looked.
+            let any = false
+            for it in items { if it.used_by.len() > 0 { any = true } }
+            let apps = if any { burl.clean.running(mac) } else { [] }
             for it in items {
+                let open = burl.clean.open_in(it.used_by, apps)
+                if open.len() > 0 { failed.push("${it.name}: $open is open, so quit it first"); continue }
                 try {
                     moved.push(burl.trash.send(it.raw.view_of(), it.node, it.bytes, it.dir, home, uid, if mac { .Mac } else { .Desktop }, stamp)?)
                 } catch { why => failed.push("${it.name}: ${why.text()}") }
@@ -127,7 +137,13 @@ fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s:
         }
         .Disks => .Disks { disks: burl.disks.list(mac), system: system_skin(mac) }
         .Skin => .Skin(system_skin(mac))
+        .LookClean => .Looked(burl.clean.look(home, mac, now_s, plan, prog, done))
     }
+}
+
+fn movable(t: bdu.Tree, n: u32, home: str) -> bool needs { std.os.Libc } {
+    let id = burl.tree.id(n)
+    !burl.trash.protected(t.path_of(id), home) && burl.trash.can_empty(burl.tree.raw_path(t, burl.tree.parent(t, id)).view_of())
 }
 
 /// Whether the computer is set to light or dark. Dark when it doesn't say.
@@ -159,8 +175,16 @@ fn prepare(mut s: burl.app.State, job: burl.app.Job) -> Work needs { std.sys.Fs 
         .Compare => .Compare { cands: if s.halt { [] } else { burl.copies.candidates(s.tree, s.home) }, gen: s.gen }
         .SaveLook => .Save { file: "look.txt", text: match s.look { .System => "system", .Light => "light", .Dark => "dark" } }
         .SaveCores => .Save { file: "cores.txt", text: "${s.cores}" }
+        .LookClean => .LookClean
         .Trash => {
             let items: Vec<Item> = []
+            if s.sweep is .Some(w) {
+                for i in 0..w.found.len() {
+                    let f = w.found[i]
+                    if f.ticked && !f.gone { items.push(Item { raw: f.raw.clone(), node: i.to_u32(), bytes: f.bytes, dir: f.dir, name: f.name.clone(), used_by: f.used_by.clone() }) }
+                }
+                return .Trash(items)
+            }
             for n in s.aside {
                 let id = burl.tree.id(n)
                 items.push(Item { raw: burl.tree.raw_path(s.tree, id), node: n, bytes: s.tree.bytes_of(id, false), dir: s.tree.is_dir(id), name: burl.tree.name(s.tree, id) })
@@ -188,6 +212,7 @@ fn finish(mut s: burl.app.State, move d: Done) {
         .Returned { nodes, left, why } => burl.app.returned(mut s, nodes, move left, why)
         .Disks { disks, system } => { s.disks = disks; s.system = system; burl.app.dress(mut s) }
         .Skin(system) => { s.system = system; burl.app.dress(mut s) }
+        .Looked(w) => burl.app.looked(mut s, move w)
         .Compared { groups, gen } => burl.app.compared(mut s, move groups, gen)
         .Nothing => {}
         .Failed { why } => burl.app.say(mut s, why, true)
@@ -228,7 +253,7 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
     let data = s.data.clone()
     let mac = s.mac
     s.busy = true
-    let long = job is .Scan(_) | .Compare { .. }
+    let long = job is .Scan(_) | .Compare { .. } | .LookClean
     if long { burl.awake.Awake.begin() }
     s.moving = job is .Trash(_) | .PutBack(_)
     let open = true
@@ -251,12 +276,12 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
                 }
             }
             if s.clip is .Some(_) { flush_clip(mut r, mut s) }
-            if s.stop && job is .Scan(_) || s.halt && job is .Compare { .. } { prog.cancel() }
+            if s.stop && job is .Scan(_) | .LookClean || s.halt && job is .Compare { .. } { prog.cancel() }
         }
         if !open {
             prog.cancel()
             // A worker stuck on a dead network drive can't be woken, so don't make the person wait.
-            if job is .Scan(_) && !done.wait_timeout(1_500_000_000) { std.os.exit(0) }
+            if job is .Scan(_) | .LookClean && !done.wait_timeout(1_500_000_000) { std.os.exit(0) }
         }
         std.tasks.Task.join_ok(move t)
     }

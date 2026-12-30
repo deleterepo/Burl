@@ -1,0 +1,128 @@
+namespace burl.clean.tests
+
+const NOW: u64 = 2_000_000_000
+const BIG: u64 = 50_000_000
+
+const APPS: str = " 1) \"loginwindow\" ASN:0x0-0x2002: \n    bundleID=\"com.apple.loginwindow\"\n    pid = 651 type=\"UIElement\"\n 2) \"Google Chrome\" ASN:0x0-0x8008: \n    bundleID=\"com.google.Chrome\"\n 3) \"Code\" ASN:0x0-0x8009: \n    bundleID=\"com.microsoft.VSCode\"\n 4) \"helper\" ASN:0x0-0x8010: \n    bundleID=[ NULL ] \n"
+
+test "each thing lands in the right group" {
+    let j = burl.clean.judge(.Caches, "com.spotify.client", true, BIG, 0, NOW) ?? { assert false; return }
+    assert j == .AppCache && j.safe()
+    let c = burl.clean.judge(.Caches, "Cypress", true, BIG, 0, NOW) ?? { assert false; return }
+    assert c == .Tool && !c.safe()
+    // macOS looks after its own, and small things aren't worth a line.
+    assert burl.clean.judge(.Caches, "com.apple.Safari", true, BIG, 0, NOW) is .None
+    assert burl.clean.judge(.Caches, "PassKit", true, BIG, 0, NOW) is .None
+    assert burl.clean.judge(.Caches, "Kit", true, BIG, 0, NOW) == .Some(.AppCache)
+    assert burl.clean.judge(.Caches, "com.small", true, 4_999_999, 0, NOW) is .None
+    let d = burl.clean.judge(.Devices, "iPhone15,2 26.6", true, BIG, 0, NOW) ?? { assert false; return }
+    assert !d.safe()
+    let a = burl.clean.judge(.Archives, "2026-01-02", true, BIG, 0, NOW) ?? { assert false; return }
+    assert !a.safe()
+}
+
+test "downloads: installers and old files only, and never folders" {
+    assert burl.clean.judge(.Downloads, "App.DMG", false, BIG, NOW - 60, NOW) == .Some(.Installer)
+    assert burl.clean.judge(.Downloads, "photo.jpg", false, BIG, NOW - 60, NOW) is .None
+    assert burl.clean.judge(.Downloads, "photo.jpg", false, BIG, NOW - 20_000_000, NOW) == .Some(.OldDownload)
+    // No date is not the same as an old one.
+    assert burl.clean.judge(.Downloads, "photo.jpg", false, BIG, 0, NOW) is .None
+    assert burl.clean.judge(.Downloads, "Taxes", true, BIG, NOW - 20_000_000, NOW) is .None
+}
+
+test "a cache belongs to its app, by bundle or by name" {
+    let apps = burl.clean.parse_apps(APPS)
+    assert apps.len() == 3
+    assert burl.clean.open_in("Google", apps) == "Google Chrome"
+    assert burl.clean.open_in("com.microsoft.VSCode.ShipIt", apps) == "Code"
+    assert burl.clean.open_in("com.microsoft.VSCodeInsiders", apps) == ""
+    assert burl.clean.open_in("Firefox", apps) == ""
+    assert burl.clean.open_in("", apps) == ""
+}
+
+test "a build folder shows its project's name" {
+    assert burl.clean.project("tongue-tied-esgeosehgufowxdpeuhyjjaztecz") == "tongue-tied"
+    assert burl.clean.project("ModuleCache.noindex") == "ModuleCache.noindex"
+}
+
+test "the folders themselves are never offered, and can't be moved" {
+    for p in burl.clean.places() {
+        if p.kind is .Whole { continue }
+        assert burl.trash.protected("/home/ada/${p.path}", "/home/ada") || p.path.starts_with("Library/Developer/")
+    }
+    assert !burl.trash.protected("/home/ada/Library/Caches/com.spotify.client", "/home/ada")
+}
+
+fn sample(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = "x".repeat(6_000_000)
+    for d in ["Library/Caches/one", "Library/Caches/two", "Library/Caches/com.apple.x", "Library/Logs", "Documents", ".Trash", ".npm/_cacache"] { std.sys.Fs.make_dir_all("$home/$d")? }
+    for f in ["Library/Caches/one/a", "Library/Caches/two/b", "Library/Caches/com.apple.x/c", ".npm/_cacache/d", "Documents/keep.bin"] { std.sys.write_text("$home/$f", body)? }
+    std.sys.Fs.symlink("$home/Documents", "$home/Library/Caches/sneaky")?
+}
+
+test "look, clean and undo: only what's listed moves, and it all comes back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let made = std.os.temp_dir("/tmp", "burl_clean")?
+        defer { std.sys.Fs.remove_tree(made) catch { std.sys.IoError { .. } => {} } }
+        let home = std.sys.Fs.resolve(made)?
+        sample(home)?
+        let plan = walk.compute_fd_plan_reserved(2, 48)
+        let prog = bdu.SlowProgress.new(plan.workers, 0, bdu.SLOW_SCAN_INTERVAL_NS, true)
+        let done = std.sync.WaitFlag.new()
+        let w = burl.clean.look(home, true, NOW, plan, prog, done)
+        std.sync.WaitFlag.close(move done)
+        bdu.SlowProgress.close(move prog)
+        assert w.unread.len() == 0
+        assert w.found.len() == 3
+        for f in w.found { assert f.ticked && (f.name == "one" || f.name == "two" || f.name == "npm packages") }
+
+        let s = burl.app.State { home: home.clone(), looking: true }
+        burl.app.looked(mut s, w.clone())
+        assert burl.app.ticked(s).0 == 3
+        burl.app.on(mut s, .MarkNone)
+        assert burl.app.ticked(s).0 == 0
+        for i in 0..3u64 { burl.app.on(mut s, .Mark(i)) }
+        // Nothing moves without the second click.
+        burl.app.on(mut s, .TrashNow)
+        assert s.jobs.len() == 0
+        burl.app.on(mut s, .Mark(2))
+        burl.app.on(mut s, .AskTrash)
+        burl.app.on(mut s, .TrashNow)
+        assert s.jobs.len() == 1
+
+        // One of them has gone since. The other still moves.
+        let gone = w.found[0]
+        std.sys.Fs.remove_tree(std.path.OsPath.from_bytes(gone.raw.view_of()).to_str()?)?
+        let moved: Vec<burl.trash.Moved> = []
+        let failed: Vec<str> = []
+        for i in 0..2u64 {
+            let f = w.found[i]
+            try { moved.push(burl.trash.send(f.raw.view_of(), i.to_u32(), f.bytes, f.dir, home, "501", .Mac, "")?) } catch { e => failed.push(e.text()) }
+        }
+        assert moved.len() == 1 && failed.len() == 1
+        let back = moved.clone()
+        burl.app.trashed(mut s, move moved, failed)
+        assert s.sweep is .Some(_)
+        let there = std.path.OsPath.from_bytes(w.found[1].raw.view_of()).to_str()?
+        assert !std.sys.Fs.exists(there)?
+        assert burl.app.ticked(s).0 == 1
+        burl.trash.put_back(back[0])?
+        burl.app.returned(mut s, [1], [], "")
+        assert std.sys.Fs.exists(there)?
+        assert burl.app.ticked(s).0 == 2
+        assert std.sys.Fs.exists("$home/Documents/keep.bin")?
+        assert std.sys.Fs.exists("$home/Library/Caches/com.apple.x/c")?
+
+        // A link inside a cache can't be used to reach somewhere protected.
+        let r = try { let _ = burl.trash.send("$home/Library/Caches/sneaky", 0, 0, true, home, "501", .Mac, "")?; "moved" } catch { e => e.text() }
+        assert r == "it changed since the scan"
+    }
+}
+
+test "only what this person can move is suggested" {
+    provide { std.os.Libc } {
+        assert burl.trash.can_empty(std.bytes.of_str("/tmp").view_of())
+        assert !burl.trash.can_empty(std.bytes.of_str("/usr").view_of())
+        assert !burl.trash.can_empty(std.bytes.of_str("/nowhere/at/all").view_of())
+    }
+}

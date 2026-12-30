@@ -45,9 +45,11 @@ const SYSTEM: [str; 26] = [
 const SEALED: [str; 14] = [
     "/System", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/private/etc", "/proc", "/sbin", "/sys", "/usr", "/run",
 ]
-const HOME_PARTS: [str; 14] = [
+const HOME_PARTS: [str; 17] = [
     "Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Videos",
     ".Trash", ".ssh", ".config", ".local", ".gnupg",
+    // Apps expect these to be there. What's inside can go.
+    "Library/Caches", "Library/Logs", ".cache",
 ]
 
 fn inside(path: str, top: str) -> bool { path == top || (path.starts_with(top) && path.len() > top.len() && path.byte(top.len()) == '/') }
@@ -207,6 +209,14 @@ pub fn put_back(m: Moved) needs { std.sys.Fs } fails { Refusal } {
     if taken { fail Refusal.Failed("something new is in its old place") }
     std.sys.Fs.rename_os(m.to, m.from) catch { e => fail refusal(e) }
     if m.note is .Some(n) { std.sys.Fs.remove_os(n) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// Whether this person could move something out of `dir`.
+pub fn can_empty(dir: [u8]) -> bool needs { std.os.Libc } {
+    let d = std.os.DirFd.open_dir_bytes(dir) catch { std.os.Errno { .. } => return false }
+    let ok = d.access_bytes(std.bytes.of_str(".").view_of(), 2)
+    std.os.DirFd.close_quiet(move d)
+    ok
 }
 
 fn refusal(e: std.sys.IoError) -> Refusal {

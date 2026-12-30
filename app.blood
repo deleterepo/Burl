@@ -18,6 +18,8 @@ pub enum Job {
     SaveLook
     SaveCores
     Disks
+    /// Look for things to clean.
+    LookClean
     /// See whether the computer has switched between light and dark.
     Skin
 }
@@ -74,6 +76,11 @@ pub enum Msg {
     Next(bool)
     Enter
     AddPointed
+    LookClean
+    /// Tick or untick one thing to clean.
+    Mark(u64)
+    MarkNone
+    ShowFound(u64)
 }
 
 pub struct Note { pub text: str, pub undo: bool = false, pub until_ns: u64 = 0, pub bad: bool = false }
@@ -92,7 +99,7 @@ pub struct Row {
 
 /// What a small menu is about, and where its corner goes.
 @derive(Copy, Eq, Show)
-pub enum Popup { Item { node: u32, x: f32, y: f32 }, Kinds, Sizes, Ages }
+pub enum Popup { Item { node: u32, x: f32, y: f32 }, Found { at: u64, x: f32, y: f32 }, Kinds, Sizes, Ages }
 
 @derive(Copy, Eq, Show)
 pub enum Look { System, Light, Dark }
@@ -208,6 +215,11 @@ pub struct State {
     pub rows: Vec<Row> = []
     pub hidden: u64 = 0
 
+    /// What there is to clean, while that page is open.
+    pub sweep: Option<burl.clean.Looked> = .None
+    /// Burl is looking for things to clean.
+    pub looking: bool = false
+
     pub aside: Vec<u32> = []
     pub asking: bool = false
     pub moved: Vec<burl.trash.Moved> = []
@@ -217,7 +229,7 @@ pub struct State {
 const MAX_ROWS: u64 = 120
 
 pub fn on(mut s: State, move msg: Msg) {
-    if s.moving && msg is .Scan(_) | .ScanPath | .Pick | .Rescan | .Home | .Add(_) | .AddPointed | .AddRemade | .TrashNow | .PutBack { return }
+    if s.moving && msg is .Scan(_) | .ScanPath | .Pick | .Rescan | .Home | .Add(_) | .AddPointed | .AddRemade | .TrashNow | .PutBack | .LookClean | .Mark(_) | .MarkNone { return }
     let menu = s.popup is .Some(_)
     if !(msg is .Tick | .Glance | .Point(_) | .PointRest(_) | .Pop(_)) { s.popup = .None }
     match move msg {
@@ -247,11 +259,12 @@ pub fn on(mut s: State, move msg: Msg) {
         .AddRemade => { for r in s.rows.clone() { if r.remade { add(mut s, r.node) } } }
         .Drop(n) => { s.aside = [x for x in s.aside if x != n]; s.asking = false }
         .DropAll => { s.aside.clear(); s.asking = false }
-        .AskTrash => s.asking = s.aside.len() > 0
+        .AskTrash => s.asking = if s.sweep is .Some(_) { ticked(s).0 > 0 } else { s.aside.len() > 0 }
         .CancelTrash => s.asking = false
         .TrashNow => {
             // The move matters more than a comparison still under way.
-            if s.asking && s.aside.len() > 0 { if s.comparing { s.halt = true }; s.jobs.push(.Trash) }
+            if s.asking && s.sweep is .Some(_) { if ticked(s).0 > 0 { s.jobs.push(.Trash) } }
+            else if s.asking && s.aside.len() > 0 { if s.comparing { s.halt = true }; s.jobs.push(.Trash) }
             s.asking = false
         }
         .PutBack => { s.note = .None; if s.moved.len() > 0 { s.jobs.push(.PutBack) } }
@@ -285,7 +298,49 @@ pub fn on(mut s: State, move msg: Msg) {
         .Next(down) => step(mut s, down)
         .Enter => if s.point is .Some(n) { open(mut s, n) }
         .AddPointed => if s.point is .Some(n) { if !s.point_rest { toggle(mut s, n) } }
+        .LookClean => if !s.looking && s.scanning.len() == 0 {
+            close(mut s)
+            s.looking = true
+            s.stop = false
+            s.live = Live {}
+            s.goal = Goal {}
+            s.rings.clear()
+            s.reading = ""
+            s.jobs.push(.LookClean)
+        }
+        .Mark(i) => {
+            if s.sweep is .Some(w) {
+                let next = w.clone()
+                if i < next.found.len() && !next.found[i].gone { next.found[i].ticked = !next.found[i].ticked }
+                s.sweep = .Some(next)
+            }
+            s.asking = false
+            s.note = .None
+        }
+        .MarkNone => {
+            if s.sweep is .Some(w) {
+                let next = w.clone()
+                for i in 0..next.found.len() { next.found[i].ticked = false }
+                s.sweep = .Some(next)
+            }
+            s.asking = false
+        }
+        .ShowFound(i) => if s.sweep is .Some(w) { if i < w.found.len() { s.jobs.push(.Reveal(w.found[i].raw.clone())) } }
     }
+}
+
+/// How many things are ticked on the Clean page, and their size.
+pub fn ticked(s: State) -> (u64, u64) {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    if s.sweep is .Some(w) { for f in w.found { if f.ticked && !f.gone { n += 1; bytes += f.bytes } } }
+    (n, bytes)
+}
+
+/// Shows what there is to clean.
+pub fn looked(mut s: State, move w: burl.clean.Looked) {
+    s.looking = false
+    if s.stop { s.jobs.push(.Disks) } else { s.sweep = .Some(move w) }
 }
 
 pub fn dress(mut s: State) { s.skin = match s.look { .System => s.system, .Light => .Day, .Dark => .Night } }
@@ -311,7 +366,7 @@ pub fn cores(s: State) -> u64 { if s.cores == 0 { advised(s) } else { std.num.mi
 pub fn say(mut s: State, text: str, bad: bool) { s.note = .Some(Note { text: text.clone(), bad }) }
 
 fn begin(mut s: State, path: str) {
-    if s.scanning.len() > 0 { return }
+    if s.scanning.len() > 0 || s.looking { return }
     let p = path.clone()
     s.back = ""
     close(mut s)
@@ -351,6 +406,7 @@ pub fn near(path: str, root: str) -> str {
 }
 
 fn close(mut s: State) {
+    s.sweep = .None
     s.has = false
     s.tree = bdu.Tree.new("/", "/", 0, 0, 0, 0)
     s.survey = burl.survey.Survey {}
@@ -692,11 +748,15 @@ pub fn compared(mut s: State, move groups: Vec<burl.copies.Group>, gen: u64) {
 /// Takes what reached the Trash out of the map, and says what happened.
 pub fn trashed(mut s: State, move moved: Vec<burl.trash.Moved>, failed: Vec<str>) {
     let bytes: u64 = 0
-    for m in moved { burl.tree.remove(mut s.tree, burl.tree.id(m.node)); bytes += m.bytes }
-    s.aside.clear()
-    s.point = .None
-    // If the open folder just went, step out to one that's still there.
-    while gone(s.tree, s.focus) { s.focus = burl.tree.parent(s.tree, burl.tree.id(s.focus)).raw }
+    for m in moved { bytes += m.bytes }
+    let sweeping = s.sweep is .Some(_)
+    if sweeping { set_gone(mut s, [m.node for m in moved], true) } else {
+        for m in moved { burl.tree.remove(mut s.tree, burl.tree.id(m.node)) }
+        s.aside.clear()
+        s.point = .None
+        // If the open folder just went, step out to one that's still there.
+        while gone(s.tree, s.focus) { s.focus = burl.tree.parent(s.tree, burl.tree.id(s.focus)).raw }
+    }
     let n = moved.len()
     let text = if n == 0 { "" } else { "Moved ${burl.text.items(n)} to the Trash. Empty it to free ${burl.text.size(bytes)}." }
     if failed.len() > 0 {
@@ -705,17 +765,25 @@ pub fn trashed(mut s: State, move moved: Vec<burl.trash.Moved>, failed: Vec<str>
     }
     s.moved = move moved
     s.note = .Some(Note { text, undo: n > 0, bad: failed.len() > 0 })
-    settle(mut s)
+    if !sweeping { settle(mut s) }
+}
+
+/// Takes things off the Clean page, or puts them back on it.
+fn set_gone(mut s: State, at: Vec<u32>, gone: bool) {
+    let .Some(w) = s.sweep.clone() else { return }
+    for i in at { if i.to_u64() < w.found.len() { w.found[i.to_u64()].gone = gone } }
+    s.sweep = .Some(w)
 }
 
 /// Puts restored items back on the map. `left` are the ones still in the Trash.
 pub fn returned(mut s: State, nodes: Vec<u32>, move left: Vec<burl.trash.Moved>, why: str) {
-    for n in nodes { burl.tree.restore(mut s.tree, burl.tree.id(n)) }
+    let sweeping = s.sweep is .Some(_)
+    if sweeping { set_gone(mut s, nodes.clone(), false) } else { for n in nodes { burl.tree.restore(mut s.tree, burl.tree.id(n)) } }
     let stuck = left.len()
     s.moved = move left
     if stuck > 0 { say(mut s, "Put back ${burl.text.items(nodes.len())}. ${burl.text.items(stuck)} stayed in the Trash: $why", true) }
     else { say(mut s, "Put back ${burl.text.items(nodes.len())}", false) }
-    settle(mut s)
+    if !sweeping { settle(mut s) }
 }
 
 /// Same view, new sizes: the arcs close up in place.

@@ -1,0 +1,204 @@
+/// Finds things that are safe to clear out, looking only in places where they're known to be. The
+/// rules live here; `burl.trash` does the moving.
+namespace burl.clean
+
+/// Why something can go.
+@derive(Copy, Eq, Show)
+pub enum Why { AppCache, Log, XcodeBuild, Packages, Tool, DeviceSupport, Archive, Installer, OldDownload }
+
+pub fn Why.label(w: Why) -> str {
+    match w {
+        .AppCache => "Cache, rebuilt when needed"
+        .Log => "Logs, only used to look into problems"
+        .XcodeBuild => "Xcode build output, made again"
+        .Packages => "Downloaded packages, fetched again when needed"
+        .Tool => "Large download. You may have to install it again yourself"
+        .DeviceSupport => "Fetched again when you connect that device to Xcode"
+        .Archive => "An app you built. Needed to read its crash reports"
+        .Installer => "Installer or disk image"
+        .OldDownload => "Untouched for six months"
+    }
+}
+
+/// Whether it comes back by itself, so losing it costs nothing but a little time.
+pub fn Why.safe(w: Why) -> bool { w is .AppCache | .Log | .XcodeBuild | .Packages }
+
+/// One thing that could go.
+pub struct Found {
+    pub raw: std.bytes.Bytes
+    pub name: str
+    pub why: Why
+    pub bytes: u64
+    pub dir: bool
+    /// The folder's own name when an app might be using it, or `""`.
+    pub used_by: str = ""
+    /// The app that has it open now, or `""`.
+    pub open: str = ""
+    pub ticked: bool = false
+    /// It's in the Trash.
+    pub gone: bool = false
+}
+
+pub fn Found.safe(f: Found) -> bool { f.why.safe() && f.open.len() == 0 }
+
+pub struct Looked { pub found: Vec<Found> = [], pub unread: Vec<str> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Caches, Logs, Builds, Devices, Archives, Downloads, Whole }
+
+pub struct Place { pub path: str, pub kind: Kind, pub name: str = "", pub mac: bool = true }
+
+/// Where to look, inside the home folder. Downloads comes last, since macOS may ask about it first.
+pub fn places() -> Vec<Place> {
+    [
+        Place { path: "Library/Caches", kind: .Caches }
+        Place { path: "Library/Logs", kind: .Logs }
+        Place { path: "Library/Developer/Xcode/DerivedData", kind: .Builds }
+        Place { path: "Library/Developer/Xcode/iOS DeviceSupport", kind: .Devices }
+        Place { path: "Library/Developer/Xcode/Archives", kind: .Archives }
+        Place { path: ".cache", kind: .Caches, mac: false }
+        Place { path: ".npm/_cacache", kind: .Whole, name: "npm packages", mac: false }
+        Place { path: ".gradle/caches", kind: .Whole, name: "Gradle packages", mac: false }
+        Place { path: ".cargo/registry", kind: .Whole, name: "Cargo packages", mac: false }
+        Place { path: "Downloads", kind: .Downloads, mac: false }
+    ]
+}
+
+/// Smaller things aren't worth a line.
+pub const LEAST: u64 = 5_000_000
+
+/// Tools that keep a program or a model in a cache folder, where it doesn't come back by itself.
+const TOOLS: [str; 8] = ["cypress", "ms-playwright", "ms-playwright-go", "puppeteer", "huggingface", "torch", "whisper", "selenium"]
+
+/// macOS's own caches that don't start with `com.apple.`, between bars so a name is matched whole.
+const SYSTEM: str = "|amsdatamigratortool|animoji|arfilecache|askpermissiond|audiounitcache|cleanup at startup|cloudkit|configuration|familycircle|familycircled|gamekit|geoservices|icloudmailagent|icloudusernotification|installation|jetpackcache|knowledge-agent|lsmimagecache|maps|mbuseragent|passkit|sharedimagecache|sirientitycache|siritts|ssu|storedownloadd|temporaryitems|trickplay|tvapp_bag|"
+
+/// Why `name`, found directly in a place of this kind, could go, or `None` if it should stay.
+pub fn judge(kind: Kind, name: str, dir: bool, bytes: u64, newest: u64, now_s: u64) -> Option<Why> {
+    if bytes < LEAST { return .None }
+    match kind {
+        .Caches => {
+            let low = std.text.ascii_lower_str(name.clone())
+            // macOS looks after its own.
+            if low.starts_with("com.apple.") || low.starts_with("apple") || SYSTEM.contains("|$low|") { return .None }
+            for t in TOOLS { if low == t { return .Some(.Tool) } }
+            .Some(.AppCache)
+        }
+        .Logs => .Some(.Log)
+        .Builds => if dir { .Some(.XcodeBuild) } else { .None }
+        .Devices => if dir { .Some(.DeviceSupport) } else { .None }
+        .Archives => if dir { .Some(.Archive) } else { .None }
+        .Whole => .Some(.Packages)
+        .Downloads => {
+            if dir { return .None }
+            let e = burl.kinds.ext(name)
+            if e == "dmg" || e == "iso" || e == "pkg" { return .Some(.Installer) }
+            if newest > 0 && now_s > newest + burl.survey.SIX_MONTHS { return .Some(.OldDownload) }
+            .None
+        }
+    }
+}
+
+/// The project a build folder belongs to: Xcode adds a dash and 28 letters to its name.
+pub fn project(name: str) -> str {
+    if name.len() < 30 { return name.clone() }
+    let cut = name.len() - 29
+    if name.byte(cut) != '-' { return name.clone() }
+    for i in (cut + 1)..name.len() { if name.byte(i) < 'a' || name.byte(i) > 'z' { return name.clone() } }
+    name[0..cut].clone()
+}
+
+/// A running app.
+pub struct App { pub name: str, pub id: str }
+
+/// Reads the list `lsappinfo` prints.
+pub fn parse_apps(text: str) -> Vec<App> {
+    let out: Vec<App> = []
+    let name = ""
+    for l in text.lines() {
+        let t = l.trim()
+        if t.contains("\" ASN:") { name = between(t, "\"", "\" ASN:") }
+        else if t.starts_with("bundleID=\"") {
+            let id = between(t, "bundleID=\"", "\"")
+            if id.len() > 0 { out.push(App { name: name.clone(), id }) }
+        }
+    }
+    out
+}
+
+/// What sits between `a` and the first `b` after it.
+fn between(t: str, a: str, b: str) -> str {
+    let from = (t.find(a) ?? { return "" }) + a.len()
+    let rest = t[from..t.len()].clone()
+    let to = rest.find(b) ?? { return "" }
+    rest[0..to].clone()
+}
+
+/// Folders that aren't named after their app.
+const NAMED: [(str, str); 5] = [
+    ("google", "com.google.chrome"), ("firefox", "org.mozilla.firefox"), ("mozilla", "org.mozilla.firefox")
+    ("vscode-cpptools", "com.microsoft.vscode"), ("deriveddata", "com.apple.dt.xcode")
+]
+
+/// The running app that uses the cache folder `name`, or `""`.
+pub fn open_in(name: str, apps: [App]) -> str {
+    if name.len() == 0 { return "" }
+    let low = std.text.ascii_lower_str(name.clone())
+    let want = low.clone()
+    for i in 0..5u64 { if NAMED[i].0 == low { want = NAMED[i].1.clone() } }
+    for i in 0..apps.len {
+        let id = std.text.ascii_lower_str(apps[i].id.clone())
+        // `com.microsoft.VSCode.ShipIt` belongs to `com.microsoft.VSCode`.
+        if want == id || want.starts_with("$id.") || low == std.text.ascii_lower_str(apps[i].name.clone()) { return apps[i].name.clone() }
+    }
+    ""
+}
+
+pub fn running(mac: bool) -> Vec<App> needs { std.sys.Process } {
+    if !mac { return [] }
+    let cmd = std.sys.Command { args: ["list"], timeout_ns: 4_000_000_000, ..std.sys.command("lsappinfo") }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    parse_apps(out.stdout)
+}
+
+/// Looks through every place and sizes what's there.
+pub fn look(home: str, mac: bool, now_s: u64, plan: walk.FdPlan, prog: bdu.SlowProgress, done: std.sync.WaitFlag) -> Looked
+    needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process }
+{
+    let out = Looked {}
+    let apps = running(mac)
+    let base = std.sys.Fs.resolve(home) catch { std.sys.IoError { .. } => home.clone() }
+    for p in places() {
+        if bdu.SlowProgress.is_cancelled(prog) { break }
+        if p.mac && !mac { continue }
+        let path = "$base/${p.path}"
+        if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) { continue }
+        // A link leads somewhere this list knows nothing about.
+        let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => continue }
+        if real != path { continue }
+        let opts = bdu.ScanOpts { one_file_system: true, exclude_kernfs: true, ..bdu.ScanOpts.default() }
+        let (t, sc) = bdu.run_tree_scan_bg<bdu.NoOpenHook>(path, opts, std.perf.now_ns(), plan, prog, bdu.NoOpenHook {}, done)
+        if sc.root_errno != 0 || (t.error_count > 0 && t.items_of(bdu.ROOT_ID) == 0) { out.unread.push(burl.tree.leaf(p.path)); continue }
+        if sc.is_active() { continue }
+        if p.kind is .Whole {
+            let bytes = t.bytes_of(bdu.ROOT_ID, false)
+            if judge(.Whole, p.name, true, bytes, 0, now_s) is .Some(why) {
+                out.found.push(Found { raw: std.bytes.Bytes.from_vec(std.bytes.of_str(path)), name: p.name.clone(), why, bytes, dir: true, ticked: true })
+            }
+            continue
+        }
+        for k in burl.tree.kids(t, bdu.ROOT_ID) {
+            let name = t.name_of(k)
+            let dir = t.is_dir(k)
+            let changed = if dir { 0 } else { burl.tree.changed(t, k).to_u64() }
+            let why = judge(p.kind, name, dir, t.bytes_of(k, false), changed, now_s) ?? { continue }
+            let used_by = match p.kind { .Caches | .Logs => name.clone(), .Builds => "DerivedData", _ => "" }
+            let open = open_in(used_by, apps)
+            let f = Found { raw: burl.tree.raw_path(t, k), name: if p.kind is .Builds { project(name) } else { name.clone() }, why, bytes: t.bytes_of(k, false), dir, used_by, open }
+            f.ticked = f.safe()
+            out.found.push(f)
+        }
+    }
+    out.found.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    out
+}

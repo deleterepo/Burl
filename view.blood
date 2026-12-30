@@ -59,11 +59,12 @@ pub fn draw(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
     let t = ui.clamp01(1.0 - (s.turn.to_f32() - turn).abs())
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(s.skin.bg()) }) }) { mut v =>
         v.col("page", ui.Box { h: .Fill }) { mut v =>
-            if s.scanning.len() > 0 { scanning(s, mut v) }
+            if s.scanning.len() > 0 || s.looking { scanning(s, mut v) }
+            else if s.sweep is .Some(w) { sweep(s, w, mut v) }
             else if s.has { map(s, t, mut v) }
             else { home(s, mut v) }
         }
-        if s.has && s.scanning.len() == 0 { if s.popup is .Some(p) { popup(s, p, mut v) } }
+        if (s.has || s.sweep is .Some(_)) && s.scanning.len() == 0 { if s.popup is .Some(p) { popup(s, p, mut v) } }
     }
 }
 
@@ -87,6 +88,7 @@ fn picks(s: burl.app.State, p: burl.app.Popup) -> Vec<Pick> {
             else { out.push(Pick { label: "Set aside", msg: .Add(node), off: node == 0 }) }
             out
         }
+        .Found { at, .. } => [Pick { label: if s.mac { "Show in Finder" } else { "Show in Files" }, msg: .ShowFound(at) }]
         .Kinds => {
             let out: Vec<Pick> = [Pick { label: "Any kind", msg: .ByKind(0), on: s.filter.kind == 0 }]
             for i in 0..burl.kinds.N { out.push(Pick { label: burl.kinds.NAMES[i], msg: .ByKind(i + 1), on: s.filter.kind == i + 1 }) }
@@ -103,7 +105,7 @@ fn popup(s: burl.app.State, p: burl.app.Popup, mut v: ui.View<burl.app.Msg>) {
     let h = list.len().to_f32() * MENU_ROW + 12.0 + (if head { 30.0 } else { 0.0 })
     let left = s.w - PANEL_W + 12.0
     let (x, y) = match p {
-        .Item { x, y, .. } => (x, y)
+        .Item { x, y, .. } | .Found { x, y, .. } => (x, y)
         .Kinds => (left, FILTER_Y)
         .Sizes => (left + CHIP_W + 6.0, FILTER_Y)
         .Ages => (s.w - 12.0 - MENU_W, FILTER_Y)
@@ -144,7 +146,12 @@ fn home(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
     v.row("home", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(56.0, 40.0), gap: 48.0 }) { mut v =>
         v.col("left", ui.Box { w: .Fixed(440.0), gap: 26.0 }) { mut v =>
             v.col("word", ui.Box { gap: 6.0 }) { mut v =>
-                v.text("name", "Burl", ink(mut v, s.skin.birch(), 46.0, ui.FACE_SEMIBOLD))
+                v.row("top", ui.Box { align: .Center }) { mut v =>
+                    v.text("name", "Burl", ink(mut v, s.skin.birch(), 46.0, ui.FACE_SEMIBOLD))
+                    v.space()
+                    v.button_styled("clean", "Clean up…", quiet(mut v, s.skin), .LookClean)
+                    v.describe_label("Clean up: find caches, logs and leftovers")
+                }
                 v.text("what", "See what fills your disk, ring by ring.", ink(mut v, s.skin.soft(), 15.0, ui.FACE_REGULAR))
             }
             v.col("disks", ui.Box { gap: 10.0 }) { mut v =>
@@ -276,10 +283,10 @@ fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
         }
         v.col("words", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
             let f = font(17.0, ui.FACE_SEMIBOLD)
-            let title = if s.stop { "Stopping…" } else if s.scanning == "/" { "Scanning this computer" } else { "Scanning ${burl.tree.leaf(s.scanning)}" }
+            let title = if s.stop { "Stopping…" } else if s.looking { "Looking for things to clean" } else if s.scanning == "/" { "Scanning this computer" } else { "Scanning ${burl.tree.leaf(s.scanning)}" }
             v.text("p", fit(mut v, title, f, s.w - 120.0), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
             v.text("n", "${burl.text.count(s.live.files)} files in ${burl.text.count(s.live.dirs)} folders", centred(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
-            if s.rings.len() == 0 && !s.stop {
+            if s.rings.len() == 0 && !s.stop && !s.looking {
                 let line = if s.reading.len() > 0 { "Reading ${s.reading}" } else { " " }
                 v.text("r", fit(mut v, line, font(13.0, ui.FACE_REGULAR), 420.0), centred(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
             }
@@ -332,6 +339,103 @@ fn dial(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
 
 fn ring_colour(s: burl.app.State, i: u64) -> ui.Color {
     match s.rings[i].rank { .Some(k) => s.skin.hue(k), .None => s.skin.rest() }
+}
+
+// Clean -------------------------------------------------------------------------------------------
+
+fn sweep(s: burl.app.State, w: burl.clean.Looked, mut v: ui.View<burl.app.Msg>) {
+    v.key(.Escape, ui.Mods {}, .ClearFind)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .PutBack)
+    v.key(.Char { ch: 'z' }, ui.Mods { ctrl: true }, .PutBack)
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 12.0, pad: ui.Insets { left: if s.mac { MAC_BUTTONS_W } else { 16.0 }, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+        v.button_styled("disks", "‹ Disks", quiet(mut v, s.skin), .Home)
+        v.text("t", "Clean up", ink(mut v, s.skin.birch(), 14.0, ui.FACE_SEMIBOLD))
+        v.space()
+        v.button_styled("again", "Look again", quiet(mut v, s.skin), .LookClean)
+    }
+    let wide = std.num.min<f32>(780.0, s.w - 48.0)
+    v.scroll("things", ui.Box { h: .Fill }) { mut v =>
+        v.col("mid", ui.Box { align: .Center, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+            v.col("list", ui.Box { w: .Fixed(wide), gap: 2.0 }) { mut v =>
+                let left: u64 = 0
+                for f in w.found { if !f.gone { left += 1 } }
+                if left == 0 {
+                    v.text_box("none", if w.found.len() > 0 { "That's everything Burl found." } else { "Nothing to clean. Burl looked at caches, logs, Xcode's leftovers and old downloads." }, .Fill, .Hug, ink(mut v, s.skin.soft(), 14.0, ui.FACE_REGULAR))
+                }
+                group(s, w, true, "Safe to clean", "Apps make or fetch these again by themselves.", wide, mut v)
+                group(s, w, false, "Worth a look", "Usually fine to remove, but check first.", wide, mut v)
+                if w.unread.len() > 0 {
+                    v.spacer("gap", .Fixed(1.0), .Fixed(12.0))
+                    v.text_box("unread", "Burl couldn't look in ${std.text.join(w.unread, ", ")}.${if s.mac { " You can allow it in System Settings, under Privacy & Security." } else { "" }}", .Fill, .Hug, ink(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
+                }
+            }
+        }
+    }
+    let st = v.style(ui.Style { bg: .Some(s.skin.raised()), clip_children: true })
+    v.col("tray", ui.Box { h: .Fixed(TRAY_H), style: st }) { mut v =>
+        if s.note is .Some(n) { notice(n, s, mut v) } else { sweep_tray(s, mut v) }
+    }
+}
+
+fn sweep_tray(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let (n, bytes) = burl.app.ticked(s)
+    let size = burl.text.size(bytes)
+    v.row("in", ui.Box { h: .Fixed(TRAY_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        if s.moving { v.text("w", "Moving to the Trash…", ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD)) }
+        else if n == 0 { v.text("t", "Tick what you'd like to clean", ink(mut v, s.skin.soft(), 14.0, ui.FACE_REGULAR)) }
+        else if s.asking {
+            v.text("q", "Move ${burl.text.items(n)} ($size) to the Trash?", ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD))
+            v.space()
+            v.button_styled("no", "Cancel", quiet(mut v, s.skin), .CancelTrash)
+            v.button_styled("yes", "Move to Trash", loud(mut v, s.skin), .TrashNow)
+        } else {
+            v.text("t", "${burl.text.items(n)} ticked", ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD))
+            v.space()
+            v.button_styled("none", "Untick all", quiet(mut v, s.skin), .MarkNone)
+            v.button_styled("clean", "Clean $size…", loud(mut v, s.skin), .AskTrash)
+        }
+    }
+}
+
+fn group(s: burl.app.State, w: burl.clean.Looked, safe: bool, title: str, about: str, wide: f32, mut v: ui.View<burl.app.Msg>) {
+    let bytes: u64 = 0
+    let n: u64 = 0
+    for f in w.found { if !f.gone && f.safe() == safe { n += 1; bytes += f.bytes } }
+    if n == 0 { return }
+    v.row("h$safe", ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.text("t", title, ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD))
+        v.text("a", about, ink(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
+        v.space()
+        v.text("s", burl.text.size(bytes), ink(mut v, s.skin.soft(), 13.0, ui.FACE_MEDIUM))
+    }
+    for i in 0..w.found.len() {
+        let f = w.found[i]
+        if f.gone || f.safe() != safe { continue }
+        let st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(s.skin.panel()), pressed_bg: .Some(s.skin.raised()), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
+        })
+        v.row("f$i", ui.Box { h: .Fixed(52.0), align: .Center, gap: 14.0, style: st }) { mut v =>
+            let bt = v.style(ui.Style {
+                color: .Some(s.skin.ink()), bg: .Some(if f.ticked { s.skin.amber() } else { s.skin.well() }), hover_bg: .Some(if f.ticked { s.skin.amber_hi() } else { s.skin.line() })
+                border: .Some(if f.ticked { s.skin.amber() } else { s.skin.line() }), border_w: 1.0
+                font: ui.Font { align: .Center, ..font(13.0, ui.FACE_SEMIBOLD) }, radius: 6.0, pad: ui.Insets.zero()
+            })
+            v.button_box("tick", if f.ticked { "✓" } else { " " }, .Fixed(22.0), .Fixed(22.0), bt, .Mark(i))
+            v.describe_label(if f.ticked { "Keep ${f.name}" } else { "Clean ${f.name}" })
+            v.col("mid", ui.Box { w: .Fixed(wide - 160.0), gap: 3.0 }) { mut v =>
+                let nf = font(14.0, ui.FACE_MEDIUM)
+                let why = if f.open.len() > 0 { "${f.open} is open. Quit it first" } else { f.why.label() }
+                v.text("n", fit(mut v, f.name, nf, wide - 170.0), v.style(ui.Style { color: .Some(s.skin.birch()), font: nf }))
+                v.text("w", fit(mut v, why, font(12.0, ui.FACE_REGULAR), wide - 170.0), ink(mut v, if f.open.len() > 0 { s.skin.link() } else { s.skin.faint() }, 12.0, ui.FACE_REGULAR))
+            }
+            v.space()
+            v.text("s", burl.text.size(f.bytes), v.style(ui.Style { color: .Some(s.skin.soft()), font: ui.Font { tabular_digits: true, ..font(13.0, ui.FACE_REGULAR) } }))
+        }
+        v.on_click(.Mark(i))
+        v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+            if e.kind is .Down { button: .Right, .. } { .Send(.Pop(.Found { at: i, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass }
+        }
+    }
 }
 
 // Map ---------------------------------------------------------------------------------------------
