@@ -64,6 +64,9 @@ test "what grew names the folder that explains it, and survives a second look" {
         let day: u64 = 86400
         assert burl.past.load(data, root, day * 10) is .None
         burl.past.save(data, scan(root), day * 10)?
+        // It also says what the next scan should expect: two files in four folders.
+        assert burl.past.expected(data, root).items == 6
+        assert burl.past.expected(data, "/elsewhere") == burl.app.Goal {}
         // Looking again the same evening doesn't replace the record.
         burl.past.save(data, scan(root), day * 10 + 60)?
         assert std.sys.Fs.list(data)?.len() == 1
@@ -169,4 +172,24 @@ test "light and dark are only checked when Burl follows the computer" {
     let fixed = burl.app.State { look: .Dark }
     burl.app.on(mut fixed, .Glance)
     assert fixed.jobs.len() == 0
+}
+
+test "a scan's rings fill with its progress" {
+    let s = burl.app.State { live: burl.app.Live { files: 30, dirs: 20, bytes: 900 } }
+    assert burl.app.progress(s) is .None
+    s.goal = burl.app.Goal { bytes: 1000 }
+    assert ((burl.app.progress(s) ?? 0.0) - 0.9).abs() < 0.001
+    s.goal.items = 200
+    assert ((burl.app.progress(s) ?? 0.0) - 0.25).abs() < 0.001
+    // More than last time still stops at full.
+    s.goal.items = 10
+    assert burl.app.progress(s) == .Some(1.0)
+    s.goal.items = 200
+    s.walked = true
+    assert burl.app.progress(s) == .Some(1.0)
+    for i in 0..burl.rings.DEPTH {
+        assert burl.rings.filled(0.0, i) == 0.0
+        assert burl.rings.filled(1.0, i) > 0.999
+        if i > 0 { assert burl.rings.filled(0.5, i) <= burl.rings.filled(0.5, i - 1) }
+    }
 }

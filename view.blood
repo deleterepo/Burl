@@ -241,6 +241,8 @@ fn gauge(s: burl.app.State, d: burl.disks.Disk, side: f32, mut v: ui.View<burl.a
 
 fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
     v.key(.Escape, ui.Mods {}, .Stop)
+    let part = burl.app.progress(s)
+    let shown = v.spring("fill", part ?? 0.0, motion.REFLOW)
     v.col("scan", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 26.0 }) { mut v =>
         let side: f32 = 300.0
         v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
@@ -252,6 +254,12 @@ fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
                     let w = st.edge(i.to_f32() + 1.0) - 1.5 - r0
                     let r = r0 + w * 0.5
                     c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
+                    if part is .Some(_) {
+                        let f = burl.rings.filled(shown, i)
+                        if f > 0.001 { c.arc(mid, r, burl.rings.radians(0.0), burl.rings.radians(f), ui.canvas.StrokeStyle { width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12) }) }
+                        continue
+                    }
+                    // Nothing to measure against, so the bars just circle.
                     let way: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
                     let start = i.to_f32() * 1.7
                     c.arc(mid, r, start, start + 1.1 + i.to_f32() * 0.45, ui.canvas.StrokeStyle {

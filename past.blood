@@ -8,6 +8,7 @@ pub struct Past { pub when_s: u64, pub total: u64, pub sizes: Map<str, u64> }
 pub struct Grown { pub node: u32, pub by: u64, pub fresh: bool }
 
 const HEAD: str = "burl sizes 1"
+const ITEMS: str = "items "
 /// Smaller things aren't written down.
 const FLOOR: u64 = 1_000_000
 const LEAST: u64 = 5_000_000
@@ -60,12 +61,27 @@ pub fn parse(text: str, when_s: u64) -> Option<Past> {
     .Some(Past { when_s, total, sizes })
 }
 
+/// How much the newest scan of `root` found, to measure the next one against. Older records don't
+/// say how many items there were.
+pub fn expected(dir: str, root: str) -> burl.app.Goal needs { std.sys.Fs } {
+    let all = times(dir, root)
+    if all.len() == 0 { return burl.app.Goal {} }
+    let text = std.sys.Fs.read_text("$dir/${prefix(root)}${all[0]}.txt") catch { _ => return burl.app.Goal {} }
+    // The rest is every big file's size, which isn't needed here.
+    let head = text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))].clone()
+    let lines = head.split("\n")
+    if lines.len() < 3 || lines[0] != HEAD { return burl.app.Goal {} }
+    let bytes = std.num.parse_u64(lines[1].trim()) ?? 0
+    let items = if lines[2].starts_with(ITEMS) { std.num.parse_u64(lines[2][ITEMS.len()..lines[2].len()]) ?? 0 } else { 0 }
+    burl.app.Goal { items, bytes }
+}
+
 /// Writes this scan down, unless there's a record from the same sitting already.
 pub fn save(dir: str, t: bdu.Tree, now_s: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = times(dir, t.root_path)
     if all.len() > 0 && now_s < all[0] + APART { return }
     let b = ""
-    b.push("$HEAD\n${t.bytes_of(bdu.ROOT_ID, false)}\t\n")
+    b.push("$HEAD\n${t.bytes_of(bdu.ROOT_ID, false)}\t\n$ITEMS${t.file_count + t.dir_count}\n")
     write_down(t, bdu.ROOT_ID, "", mut b)
     std.sys.Fs.make_dir_all(dir)?
     let pre = prefix(t.root_path)

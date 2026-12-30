@@ -65,7 +65,7 @@ Choose fewer if you want the rest of the computer to stay responsive during a bi
 
 ## What it keeps
 
-Burl writes one small list per scanned disk or folder, at most once a day: the path and size of everything over 1 MB. It keeps the last six, and that's what **Grew** compares with. They stay on your computer, in `~/Library/Application Support/Burl` on macOS or `~/.local/share/burl` on Linux. Delete the folder whenever you like.
+Burl writes one small list per scanned disk or folder, at most once a day: the path and size of everything over 1 MB, and how many items there were. It keeps the last six. **Grew** compares with them, and the rings use the newest to show how far along a scan is. They stay on your computer, in `~/Library/Application Support/Burl` on macOS or `~/.local/share/burl` on Linux. Delete the folder whenever you like.
 
 ## Limits
 

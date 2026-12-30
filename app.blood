@@ -119,6 +119,10 @@ pub struct Scan {
 @derive(Copy)
 pub struct Live { pub files: u64 = 0, pub dirs: u64 = 0, pub bytes: u64 = 0 }
 
+/// What a scan is expected to find. Zero means unknown.
+@derive(Copy, Eq, Show)
+pub struct Goal { pub items: u64 = 0, pub bytes: u64 = 0 }
+
 pub struct State {
     pub w: f32 = 1180.0
     pub h: f32 = 760.0
@@ -150,6 +154,9 @@ pub struct State {
     pub scanning: str = ""
     pub stop: bool = false
     pub live: Live = Live {}
+    pub goal: Goal = Goal {}
+    /// Every folder has been read, and Burl is working out what to show.
+    pub walked: bool = false
     /// Whether `tree` and `survey` hold a finished scan.
     pub has: bool = false
     pub tree: bdu.Tree = bdu.Tree.new("/", "/", 0, 0, 0, 0)
@@ -297,7 +304,19 @@ fn begin(mut s: State, path: str) {
     s.scanning = p.clone()
     s.stop = false
     s.live = Live {}
+    s.goal = Goal {}
+    s.walked = false
     s.jobs.push(.Scan(p))
+}
+
+fn share(n: u64, of: u64) -> f32 { ui.clamp01((n.to_f64() / of.to_f64()).to_f32()) }
+
+/// How far along the scan is, from 0 to 1, or `None` when there's nothing to measure it against.
+pub fn progress(s: State) -> Option<f32> {
+    if s.goal.items == 0 && s.goal.bytes == 0 { return .None }
+    if s.walked { return .Some(1.0) }
+    // Items track the time a scan takes better than bytes: one huge file is read in an instant.
+    .Some(if s.goal.items > 0 { share(s.live.files + s.live.dirs, s.goal.items) } else { share(s.live.bytes, s.goal.bytes) })
 }
 
 fn close(mut s: State) {
