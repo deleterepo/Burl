@@ -1,0 +1,142 @@
+/// What Burl learns about a scan before showing it: what each folder is made of, how recently it
+/// changed, the biggest files, and what is easy to clear out.
+namespace burl.survey
+
+/// A reason something is easy to clear out.
+@derive(Copy, Eq, Show)
+pub enum Why { Packages, Cache, Build, Installer, OldDownload }
+
+pub fn Why.label(w: Why) -> str {
+    match w {
+        .Packages => "Packages you can reinstall"
+        .Cache => "Cache, rebuilt when needed"
+        .Build => "Build output, made again"
+        .Installer => "Installer or disk image"
+        .OldDownload => "Untouched for six months"
+    }
+}
+
+/// Whether it can be made or fetched again, so losing it costs only time.
+pub fn Why.remade(w: Why) -> bool { w is .Packages | .Cache | .Build }
+
+@derive(Copy, Eq, Show)
+pub struct Win { pub node: u32, pub why: Why }
+
+pub struct Survey {
+    /// Newest change under each node, in Unix seconds (0 if unknown).
+    pub newest: Vec<u32> = []
+    /// The kind holding the most bytes under each node.
+    pub kind: Vec<u8> = []
+    pub biggest: Vec<u32> = []
+    pub wins: Vec<Win> = []
+}
+
+pub const BIGGEST: u64 = 150
+const WIN_FLOOR: u64 = 5_000_000
+const SIX_MONTHS: u64 = 15_552_000
+
+pub fn take(t: bdu.Tree, now_s: u64) -> Survey {
+    let n = t.nodes.len()
+    let newest: Vec<u32> = Vec.filled(n, 0)
+    let kind: Vec<u8> = Vec.filled(n, 7)
+    let sums: Vec<[u64; 8]> = Vec.filled(t.dirs.len(), [0; 8])
+    // The scanner adds every folder before what is in it, so walking backwards meets children first.
+    for back in 0..n {
+        let i = n - 1 - back
+        let nd = t.nodes[i]
+        let up = nd.parent.raw.to_u64()
+        let up_dir = t.nodes[up].aux.to_u64()
+        if nd.flags.kind() is .Dir {
+            let d = nd.aux.to_u64()
+            let sum = sums[d]
+            let best: u64 = 7
+            for k in 0..8u64 { if sum[k] > sum[best] { best = k } }
+            kind[i] = best.to_u8()
+            if newest[i] == 0 { newest[i] = bdu.clamp_mtime_u32(t.dirs[d].mtime) }
+            if i > 0 {
+                let into = sums[up_dir]
+                for k in 0..8u64 { into[k] += sum[k] }
+                sums[up_dir] = into
+            }
+        } else if i > 0 {
+            let k = burl.kinds.of(t.name_of(burl.tree.id(i.to_u32())))
+            kind[i] = k.to_u8()
+            newest[i] = burl.tree.changed(t, burl.tree.id(i.to_u32()))
+            let into = sums[up_dir]
+            into[k] += nd.dsize
+            sums[up_dir] = into
+        }
+        if i > 0 && newest[i] > newest[up] { newest[up] = newest[i] }
+    }
+    let wins = find_wins(t, newest, now_s)
+    Survey { newest, kind, biggest: find_biggest(t), wins }
+}
+
+fn find_biggest(t: bdu.Tree) -> Vec<u32> {
+    // Raise the bar until few enough files clear it, then sort those.
+    let floor: u64 = 1_000_000
+    let ids: Vec<bdu.NodeId> = []
+    for i in 1..t.nodes.len() {
+        let nd = t.nodes[i]
+        if nd.flags.kind() is .Dir || nd.dsize < floor { continue }
+        ids.push(burl.tree.id(i.to_u32()))
+        if ids.len() >= BIGGEST * 8 {
+            t.sort_ids(mut ids, .Size, .Desc, false)
+            while ids.len() > BIGGEST { let _ = ids.pop() catch { NotFound => bdu.ROOT_ID } }
+            floor = t.bytes_of(ids[BIGGEST - 1], false)
+        }
+    }
+    t.sort_ids(mut ids, .Size, .Desc, false)
+    let out: Vec<u32> = []
+    for i in 0..ids.len() { if i < BIGGEST { out.push(ids[i].raw) } }
+    out
+}
+
+fn find_wins(t: bdu.Tree, newest: Vec<u32>, now_s: u64) -> Vec<Win> {
+    let found: Vec<Win> = []
+    let todo: Vec<bdu.NodeId> = [bdu.ROOT_ID]
+    while todo.len() > 0 {
+        let dir = todo.pop() catch { NotFound => bdu.ROOT_ID }
+        let kids = burl.tree.kids(t, dir)
+        let dir_name = burl.tree.name(t, dir)
+        for i in 0..kids.len() {
+            let k = kids[i]
+            if t.bytes_of(k, false) < WIN_FLOOR { break }
+            let why = judge(t, dir_name, kids, k, newest[k.raw.to_u64()].to_u64(), now_s)
+            if why is .Some(w) { found.push(Win { node: k.raw, why: w }) } else if t.is_dir(k) { todo.push(k) }
+        }
+    }
+    found.sort_by { a, b => t.nodes[b.node.to_u64()].dsize.cmp(t.nodes[a.node.to_u64()].dsize) }
+    found
+}
+
+fn has(t: bdu.Tree, ids: Vec<bdu.NodeId>, name: str) -> bool {
+    for id in ids { if t.name_of(id) == name { return true } }
+    false
+}
+
+fn judge(t: bdu.Tree, dir_name: str, siblings: Vec<bdu.NodeId>, id: bdu.NodeId, newest: u64, now_s: u64) -> Option<Why> {
+    let name = t.name_of(id)
+    if t.is_dir(id) {
+        if name == "node_modules" || name == "Pods" { return .Some(.Packages) }
+        if name == "DerivedData" || name == ".next" || name == ".turbo" { return .Some(.Build) }
+        // Common words, so they only count beside the project file that makes them build output.
+        if name == "target" && (has(t, siblings, "Cargo.toml") || has(t, siblings, "pom.xml")) { return .Some(.Build) }
+        if name == "build" && (has(t, siblings, "build.gradle") || has(t, siblings, "build.gradle.kts") || has(t, siblings, "CMakeLists.txt")) { return .Some(.Build) }
+        if dir_name == "Caches" || dir_name == ".cache" || name == "__pycache__" || name == "_cacache" { return .Some(.Cache) }
+        return .None
+    }
+    let e = burl.kinds.ext(name)
+    if e == "dmg" || e == "iso" || e == "pkg" { return .Some(.Installer) }
+    if dir_name == "Downloads" && newest > 0 && now_s > newest + SIX_MONTHS { return .Some(.OldDownload) }
+    .None
+}
+
+/// An age step for [[burl.theme.age]].
+pub fn age_step(newest: u64, now_s: u64) -> u64 {
+    if newest == 0 { return 5 }
+    let days = now_s.saturating_sub(newest) / 86400
+    if days < 7 { 0 } else if days < 30 { 1 } else if days < 180 { 2 } else if days < 365 { 3 } else if days < 1095 { 4 } else { 5 }
+}
+
+pub const AGE_NAMES: [str; 6] = ["This week", "This month", "6 months", "This year", "3 years", "Older"]

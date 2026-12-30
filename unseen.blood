@@ -1,0 +1,44 @@
+/// Space the disk says is used that no scanned file accounts for.
+namespace burl.unseen
+
+pub struct Unseen { pub bytes: u64 = 0, pub reasons: Vec<str> = [] }
+
+/// `None` when `root` isn't a whole disk, or the two figures agree closely enough.
+pub fn look(root: str, scanned: u64, errors: u64, mac: bool) -> Option<Unseen> needs { std.sys.Process } {
+    for d in burl.disks.list(mac) {
+        if d.path != root && !(d.path == "/" && root == burl.trash.MAC_DATA) { continue }
+        let snaps = if mac { snapshots(root) } else { 0 }
+        return explain(d.used, scanned, errors, snaps, mac)
+    }
+    .None
+}
+
+pub fn explain(used: u64, scanned: u64, errors: u64, snaps: u64, mac: bool) -> Option<Unseen> {
+    let bytes = used.saturating_sub(scanned)
+    // Every disk keeps some space for its own records.
+    if bytes < 200_000_000 || bytes * 50 < used { return .None }
+    let why: Vec<str> = []
+    if errors > 0 {
+        let n = if errors == 1 { "1 folder" } else { "${burl.text.count(errors)} folders" }
+        why.push(if mac { "$n couldn't be read. Giving Burl Full Disk Access shows them." } else { "$n couldn't be read. An administrator could see them." })
+    }
+    if snaps > 0 {
+        let n = if snaps == 1 { "1 snapshot" } else { "${burl.text.count(snaps)} snapshots" }
+        why.push("$n of this disk from Time Machine. macOS removes old ones when it needs the space.")
+    }
+    if mac { why.push("macOS's own system volume, updates and memory files share this disk but aren't in this scan.") }
+    else { why.push("Files that were deleted while an app still has them open. Restarting the app frees them.") }
+    .Some(Unseen { bytes, reasons: why })
+}
+
+fn snapshots(root: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.Command { args: ["listlocalsnapshots", root.clone()], timeout_ns: 4_000_000_000, ..std.sys.command("tmutil") }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 0 }
+    count_snapshots(out.stdout)
+}
+
+pub fn count_snapshots(text: str) -> u64 {
+    let n: u64 = 0
+    for l in text.lines() { if l.trim().starts_with("com.apple.") { n += 1 } }
+    n
+}

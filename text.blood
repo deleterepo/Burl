@@ -1,0 +1,52 @@
+/// Sizes, counts and ages in words.
+namespace burl.text
+
+const UNITS: [str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"]
+
+/// Bytes in decimal units, the way Finder and disk makers count: `4.2 GB`.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000 { return if bytes == 0 { "0 KB" } else { "1 KB" } }
+    let v = bytes.to_f64() / 1000.0
+    let u: u64 = 0
+    while v >= 999.5 && u < 5 { v /= 1000.0; u += 1 }
+    let unit = UNITS[u]
+    if v < 9.95 && u > 0 {
+        let tenths = (v * 10.0 + 0.5).to_u64()
+        return "${tenths / 10}.${tenths % 10} $unit"
+    }
+    "${(v + 0.5).to_u64()} $unit"
+}
+
+/// `1234567` as `1,234,567`.
+pub fn count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tail = n % 1000
+    let pad = if tail < 10 { "00" } else if tail < 100 { "0" } else { "" }
+    "${count(n / 1000)},$pad$tail"
+}
+
+pub fn items(n: u64) -> str { if n == 1 { "1 item" } else { "${count(n)} items" } }
+
+/// A share of a whole: `37%`, or `<1%`.
+pub fn share(part: u64, whole: u64) -> str {
+    if whole == 0 || part == 0 { return "0%" }
+    let p = (part.to_f64() * 100.0 / whole.to_f64() + 0.5).to_u64()
+    if p == 0 { "<1%" } else { "$p%" }
+}
+
+/// How long ago the last scan was: `since 3 days ago`.
+pub fn since(then_s: u64, now_s: u64) -> str {
+    let gap = now_s.saturating_sub(then_s)
+    let days = (gap + 21600) / 86400
+    if gap < 3600 { "in the last hour" } else if days == 0 { "since earlier today" } else if days == 1 { "since yesterday" } else if days < 60 { "since $days days ago" } else { "since ${days / 30} months ago" }
+}
+
+pub fn ago(then_s: u64, now_s: u64) -> str {
+    if then_s == 0 { return "date unknown" }
+    let days = now_s.saturating_sub(then_s) / 86400
+    if days == 0 { return "changed today" }
+    if days == 1 { return "changed yesterday" }
+    if days < 60 { return "changed $days days ago" }
+    if days < 730 { return "changed ${days / 30} months ago" }
+    "changed ${days / 365} years ago"
+}

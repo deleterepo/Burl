@@ -1,0 +1,753 @@
+/// Everything Burl puts on screen.
+namespace burl.view
+
+const PANEL_W: f32 = 380.0
+const BAR_H: f32 = 56.0
+const TRAY_H: f32 = 64.0
+const ROW_H: f32 = 40.0
+const CHIP_W: f32 = 114.0
+/// Where the filter menus open, just under their buttons.
+const FILTER_Y: f32 = 142.0
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+fn ink(mut v: ui.View<burl.app.Msg>, c: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: font(size, face) })
+}
+
+fn centred(mut v: ui.View<burl.app.Msg>, c: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: font(size, face), text_align: .Some(.Center) })
+}
+
+fn quiet(mut v: ui.View<burl.app.Msg>, k: burl.theme.Skin, on_panel: bool = false) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(k.soft()), hover_color: .Some(k.birch()), font: font(13.0, ui.FACE_MEDIUM)
+        bg: .Some(if on_panel { k.raised() } else { k.panel() }), hover_bg: .Some(if on_panel { k.line() } else { k.raised() })
+        pressed_bg: .Some(k.line()), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
+    })
+}
+
+fn loud(mut v: ui.View<burl.app.Msg>, k: burl.theme.Skin) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(k.ink()), font: font(13.0, ui.FACE_SEMIBOLD)
+        bg: .Some(k.amber()), hover_bg: .Some(k.amber_hi()), pressed_bg: .Some(k.amber_hi())
+        radius: 8.0, pad: ui.Insets.xy(14.0, 7.0)
+    })
+}
+
+/// `text`, shortened in the middle to fit `w` points, so a file keeps its ending.
+fn fit(mut v: ui.View<burl.app.Msg>, text: str, f: ui.Font, w: f32) -> str {
+    let full = v.measure_text(text, f)
+    if full <= w || text.len() < 8 { return text.clone() }
+    let keep = (text.len().to_f32() * w / full).to_u64()
+    loop (k: u64 = keep) {
+        if k < 6 { break "…" }
+        let tail = std.num.min<u64>(k / 3, 14)
+        let a = text.floor_char_boundary(k - tail - 1)
+        let b = text.floor_char_boundary(text.len() - tail)
+        let cut = "${text[0..a]}…${text[b..text.len()]}"
+        if v.measure_text(cut, f) <= w { break cut }
+        continue(k - 2)
+    }
+}
+
+pub fn draw(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    // Kept at the root so the map's opening move plays from the first frame it's shown.
+    let turn = v.spring("turn", s.turn.to_f32(), motion.REFLOW)
+    let t = ui.clamp01(1.0 - (s.turn.to_f32() - turn).abs())
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(s.skin.bg()) }) }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            if s.scanning.len() > 0 { scanning(s, mut v) }
+            else if s.has { map(s, t, mut v) }
+            else { home(s, mut v) }
+        }
+        if s.has && s.scanning.len() == 0 { if s.popup is .Some(p) { popup(s, p, mut v) } }
+    }
+}
+
+// Menus -------------------------------------------------------------------------------------------
+
+struct Pick { label: str, msg: burl.app.Msg, on: bool = false, off: bool = false }
+
+const MENU_W: f32 = 216.0
+const MENU_ROW: f32 = 30.0
+
+fn picks(s: burl.app.State, p: burl.app.Popup) -> Vec<Pick> {
+    match p {
+        .Item { node, .. } => {
+            let id = burl.tree.id(node)
+            let out: Vec<Pick> = []
+            if s.tree.is_dir(id) && node != s.focus { out.push(Pick { label: "Look inside", msg: .Open(node) }) }
+            if burl.app.can_peek(s, node) { out.push(Pick { label: if s.mac { "Quick Look" } else { "Open" }, msg: .Peek(node) }) }
+            out.push(Pick { label: if s.mac { "Show in Finder" } else { "Show in Files" }, msg: .RevealAt(node) })
+            out.push(Pick { label: "Copy path", msg: .CopyPath(node) })
+            if burl.app.is_aside(s, node) { out.push(Pick { label: "Keep", msg: .Drop(node) }) }
+            else { out.push(Pick { label: "Set aside", msg: .Add(node), off: node == 0 }) }
+            out
+        }
+        .Kinds => {
+            let out: Vec<Pick> = [Pick { label: "Any kind", msg: .ByKind(0), on: s.filter.kind == 0 }]
+            for i in 0..burl.kinds.N { out.push(Pick { label: burl.kinds.NAMES[i], msg: .ByKind(i + 1), on: s.filter.kind == i + 1 }) }
+            out
+        }
+        .Sizes => [Pick { label: burl.app.SIZE_NAMES[i], msg: .BySize(i), on: s.filter.size == i } for i in 0..5u64]
+        .Ages => [Pick { label: burl.app.AGE_NAMES[i], msg: .ByAge(i), on: s.filter.age == i } for i in 0..6u64]
+    }
+}
+
+fn popup(s: burl.app.State, p: burl.app.Popup, mut v: ui.View<burl.app.Msg>) {
+    let list = picks(s, p)
+    let head = p is .Item { .. }
+    let h = list.len().to_f32() * MENU_ROW + 12.0 + (if head { 30.0 } else { 0.0 })
+    let left = s.w - PANEL_W + 12.0
+    let (x, y) = match p {
+        .Item { x, y, .. } => (x, y)
+        .Kinds => (left, FILTER_Y)
+        .Sizes => (left + CHIP_W + 6.0, FILTER_Y)
+        .Ages => (s.w - 12.0 - MENU_W, FILTER_Y)
+    }
+    // Kept inside the window, wherever the click was.
+    x = std.num.max<f32>(8.0, std.num.min<f32>(x, s.w - MENU_W - 8.0))
+    y = std.num.max<f32>(8.0, std.num.min<f32>(y, s.h - h - 8.0))
+    v.rect("away", ui.Box { h: .Fill })
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Wheel)) { move e => if e.kind is .Down { .. } { .Send(.Unpop) } else { .Take } }
+    v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(s.skin.panel()), border: .Some(s.skin.line()), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(6.0)
+            shadow_alpha: 0.32, shadow_blur: 24.0, shadow_dy: 8.0
+        })
+        v.col("menu", ui.Box { w: .Fixed(MENU_W), h: .Fixed(h), style: st }) { mut v =>
+            if p is .Item { node, .. } {
+                v.row("name", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.text("t", fit(mut v, burl.tree.name(s.tree, burl.tree.id(node)), font(12.0, ui.FACE_MEDIUM), MENU_W - 36.0), ink(mut v, s.skin.faint(), 12.0, ui.FACE_MEDIUM))
+                }
+            }
+            for i in 0..list.len() {
+                let it = list[i]
+                let c = if it.on { s.skin.link() } else { s.skin.birch() }
+                let rs = v.style(ui.Style {
+                    color: .Some(c), font: font(13.0, if it.on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), radius: 6.0
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(s.skin.raised()), pressed_bg: .Some(s.skin.line()), pad: ui.Insets.xy(10.0, 6.0)
+                })
+                if !it.off { v.button_box("m$i", it.label, .Fill, .Fixed(MENU_ROW), rs, it.msg.clone()) }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Unpop)
+}
+
+// Start -------------------------------------------------------------------------------------------
+
+fn home(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.row("home", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(56.0, 40.0), gap: 48.0 }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(440.0), gap: 26.0 }) { mut v =>
+            v.col("word", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("name", "Burl", ink(mut v, s.skin.birch(), 46.0, ui.FACE_SEMIBOLD))
+                v.text("what", "See what fills your disk, ring by ring.", ink(mut v, s.skin.soft(), 15.0, ui.FACE_REGULAR))
+            }
+            v.col("disks", ui.Box { gap: 10.0 }) { mut v =>
+                for i in 0..s.disks.len() { if i < 4 { disk(s, s.disks[i], i, mut v) } }
+            }
+            v.col("places", ui.Box { gap: 10.0 }) { mut v =>
+                v.text("h", "Folders", ink(mut v, s.skin.faint(), 13.0, ui.FACE_MEDIUM))
+                v.row("list", ui.Box { gap: 8.0 }) { mut v =>
+                    for i in 0..s.places.len() {
+                        let p = s.places[i]
+                        let label = if p == s.home { "Home" } else { burl.tree.leaf(p) }
+                        v.button_styled("p$i", label, quiet(mut v, s.skin), .Scan(p.clone()))
+                    }
+                }
+            }
+            v.row("path", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let st = v.style(ui.Style {
+                    bg: .Some(s.skin.well()), hover_bg: .Some(s.skin.well()), border: .Some(s.skin.line()), border_w: 1.0
+                    radius: 8.0, color: .Some(if s.path.len() > 0 { s.skin.birch() } else { s.skin.faint() })
+                    font: font(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 7.0), caret_ink: .Some(s.skin.amber())
+                })
+                v.field("typed", "Or type a folder's path", s.path, ui.FieldSpec { style: st, h: .Fixed(32.0) }) { move p => .Path(move p) }
+                v.on_key(.Enter, ui.Mods {}, .ScanPath)
+                v.button_styled("go", "Scan folder", loud(mut v, s.skin), .ScanPath)
+                if s.mac { v.button_styled("pick", "Choose…", quiet(mut v, s.skin), .Pick) }
+            }
+            if burl.app.most_cores(s) > 1 { cores(s, mut v) }
+            v.row("look", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("h", "Appearance", ink(mut v, s.skin.faint(), 13.0, ui.FACE_MEDIUM))
+                v.row("set", ui.Box { w: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(s.skin.well()), radius: 9.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+                    chip(mut v, s.skin, "a", "System", s.look is .System, .Wear(.System))
+                    chip(mut v, s.skin, "l", "Light", s.look is .Light, .Wear(.Light))
+                    chip(mut v, s.skin, "d", "Dark", s.look is .Dark, .Wear(.Dark))
+                }
+            }
+            if s.note is .Some(n) {
+                v.text_box("note", n.text, .Fill, .Hug, ink(mut v, if n.bad { s.skin.ember() } else { s.skin.soft() }, 13.0, ui.FACE_REGULAR))
+            }
+        }
+        let side = std.num.min<f32>(560.0, std.num.min<f32>(s.w - 440.0 - 160.0, s.h - 110.0))
+        if side > 220.0 && s.disks.len() > 0 {
+            v.col("art", ui.Box { w: .Fixed(side), h: .Fill, align: .Center, justify: .Center }) { mut v => gauge(s, s.disks[0], side, mut v) }
+        }
+    }
+}
+
+fn disk(s: burl.app.State, d: burl.disks.Disk, i: u64, mut v: ui.View<burl.app.Msg>) {
+    let part = if d.total == 0 { 0.0 } else { (d.used.to_f64() / d.total.to_f64()).to_f32() }
+    let card = v.style(ui.Style {
+        bg: .Some(s.skin.panel()), hover_bg: .Some(s.skin.raised()), pressed_bg: .Some(s.skin.raised()), radius: 12.0
+        pad: ui.Insets.xy(18.0, 15.0)
+    })
+    v.col("d$i", ui.Box { style: card, gap: 11.0 }) { mut v =>
+        v.row("t", ui.Box { align: .Center }) { mut v =>
+            v.text("n", d.name, ink(mut v, s.skin.birch(), 16.0, ui.FACE_SEMIBOLD))
+            v.space()
+            v.text("f", "${burl.text.size(d.free)} free of ${burl.text.size(d.total)}", ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+        }
+        v.stack("bar", ui.Box { h: .Fixed(6.0) }) { mut v =>
+            v.rect("track", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(s.skin.line()), radius: 3.0 }) })
+            let tint = if part > 0.9 { s.skin.ember() } else { s.skin.amber() }
+            v.rect("used", ui.Box { w: .Fixed(std.num.max<f32>(6.0, 404.0 * part)), h: .Fill, style: v.style(ui.Style { bg: .Some(tint), radius: 3.0 }) })
+        }
+    }
+    v.on_click(.Scan(d.path.clone()))
+    v.describe_label("Scan ${d.name}")
+}
+
+/// The first disk as a ring map with nothing scanned yet: filled as far as the disk is.
+fn gauge(s: burl.app.State, d: burl.disks.Disk, side: f32, mut v: ui.View<burl.app.Msg>) {
+    let part = if d.total == 0 { 0.0 } else { (d.used.to_f64() / d.total.to_f64()).to_f32() }
+    let grow = v.spring("fill", part, motion.REFLOW)
+    v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        v.canvas("c", ui.Size.new(side, side)) { mut c, _ =>
+            let st = burl.rings.Stage.fit(side, side)
+            let mid = ui.canvas.Pt.new(st.cx, st.cy)
+            for i in 0..burl.rings.DEPTH {
+                let r0 = st.edge(i.to_f32()) + 1.5
+                let r1 = st.edge(i.to_f32() + 1.0) - 1.5
+                let w = r1 - r0
+                c.arc(mid, r0 + w * 0.5, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
+                let tone = ui.Color.mix_srgb(s.skin.age(i / 2), s.skin.bg(), 0.10 + i.to_f32() * 0.09)
+                c.arc(mid, r0 + w * 0.5, burl.rings.radians(0.0), burl.rings.radians(ui.clamp01(grow)), ui.canvas.StrokeStyle { width: w, ink: tone })
+            }
+        }
+        v.col("t", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            v.text("u", burl.text.size(d.used), centred(mut v, s.skin.birch(), 25.0, ui.FACE_SEMIBOLD))
+            v.text("l", "used", centred(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+// Scanning ----------------------------------------------------------------------------------------
+
+fn scanning(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.key(.Escape, ui.Mods {}, .Stop)
+    v.col("scan", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 26.0 }) { mut v =>
+        let side: f32 = 300.0
+        v.stack("g", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.canvas("c", ui.Size.new(side, side)) { mut c, _ =>
+                let st = burl.rings.Stage.fit(side, side)
+                let mid = ui.canvas.Pt.new(st.cx, st.cy)
+                for i in 0..burl.rings.DEPTH {
+                    let r0 = st.edge(i.to_f32()) + 1.5
+                    let w = st.edge(i.to_f32() + 1.0) - 1.5 - r0
+                    let r = r0 + w * 0.5
+                    c.arc(mid, r, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: w, ink: s.skin.well() })
+                    let way: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+                    let start = i.to_f32() * 1.7
+                    c.arc(mid, r, start, start + 1.1 + i.to_f32() * 0.45, ui.canvas.StrokeStyle {
+                        width: w, ink: ui.Color.mix_srgb(s.skin.hue(i), s.skin.bg(), 0.12)
+                        drift: .Spin { rad_per_s: way * (1.5 - i.to_f32() * 0.17) }
+                    })
+                }
+            }
+            v.col("t", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("b", burl.text.size(s.live.bytes), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
+            }
+        }
+        v.col("words", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            let f = font(17.0, ui.FACE_SEMIBOLD)
+            let title = if s.stop { "Stopping…" } else if s.scanning == "/" { "Scanning this computer" } else { "Scanning ${burl.tree.leaf(s.scanning)}" }
+            v.text("p", fit(mut v, title, f, s.w - 120.0), centred(mut v, s.skin.birch(), 17.0, ui.FACE_SEMIBOLD))
+            v.text("n", "${burl.text.count(s.live.files)} files in ${burl.text.count(s.live.dirs)} folders", centred(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+        }
+        if !s.stop { v.button_styled("stop", "Stop", quiet(mut v, s.skin), .Stop) }
+    }
+}
+
+// Map ---------------------------------------------------------------------------------------------
+
+fn map(s: burl.app.State, t: f32, mut v: ui.View<burl.app.Msg>) {
+    keys(mut v)
+    bar(s, mut v)
+    let open = s.aside.len() > 0 || s.note is .Some(_)
+    let tray = v.spring("tray", if open { TRAY_H } else { 0.0 }, motion.REFLOW)
+    let body_h = std.num.max<f32>(200.0, s.h - BAR_H - tray)
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        stage(s, t, std.num.max<f32>(280.0, s.w - PANEL_W), body_h, mut v)
+        panel(s, mut v)
+    }
+    if tray > 0.5 {
+        let st = v.style(ui.Style { bg: .Some(s.skin.raised()), clip_children: true })
+        v.col("tray", ui.Box { h: .Fixed(tray), style: st }) { mut v =>
+            if s.note is .Some(n) { notice(n, s, mut v) } else if s.aside.len() > 0 { aside(s, mut v) }
+        }
+    }
+}
+
+fn keys(mut v: ui.View<burl.app.Msg>) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, .ClearFind)
+    v.key(.Backspace, none, .Up)
+    v.key(.Left, none, .Up)
+    v.key(.Right, none, .Enter)
+    v.key(.Up, none, .Next(false))
+    v.key(.Down, none, .Next(true))
+    v.key(.Space, none, .AddPointed)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .PutBack)
+    v.key(.Char { ch: 'z' }, ui.Mods { ctrl: true }, .PutBack)
+    v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .PeekPointed)
+    v.key(.Char { ch: 'y' }, ui.Mods { ctrl: true }, .PeekPointed)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Rescan)
+    v.key(.Char { ch: 'r' }, ui.Mods { ctrl: true }, .Rescan)
+}
+
+fn bar(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.button_styled("disks", "‹ Disks", quiet(mut v, s.skin), .Home)
+        v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+        crumbs(s, mut v)
+        v.space()
+        if s.tree.error_count > 0 {
+            v.text("err", if s.tree.error_count == 1 { "1 folder couldn't be read" } else { "${burl.text.count(s.tree.error_count)} folders couldn't be read" }, ink(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
+            v.spacer("gap2", .Fixed(8.0), .Fixed(1.0))
+        }
+        v.button_styled("show", if s.mac { "Show in Finder" } else { "Show in Files" }, quiet(mut v, s.skin), .Reveal)
+        v.button_styled("again", "Rescan", quiet(mut v, s.skin), .Rescan)
+    }
+}
+
+fn crumbs(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let trail = burl.tree.trail(s.tree, burl.tree.id(s.focus))
+    let n = trail.len()
+    let link = v.style(ui.Style {
+        color: .Some(s.skin.soft()), hover_color: .Some(s.skin.birch()), font: font(14.0, ui.FACE_REGULAR)
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(s.skin.panel()), pressed_bg: .Some(s.skin.raised())
+        radius: 6.0, pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let sep = ink(mut v, s.skin.faint(), 14.0, ui.FACE_REGULAR)
+    let skipped = false
+    for i in 0..n {
+        // Long trails keep the start and the last two folders.
+        if n > 4 && i > 0 && i + 2 < n {
+            if !skipped { v.text("dots", "› …", sep); skipped = true }
+            continue
+        }
+        if i > 0 { v.text("s$i", "›", sep) }
+        let name = burl.tree.name(s.tree, trail[i])
+        if i + 1 == n {
+            let f = font(14.0, ui.FACE_SEMIBOLD)
+            v.row("here", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                v.text("t", fit(mut v, name, f, 240.0), ink(mut v, s.skin.birch(), 14.0, ui.FACE_SEMIBOLD))
+            }
+        } else {
+            v.button_styled("c$i", fit(mut v, name, font(14.0, ui.FACE_REGULAR), 150.0), link, .Open(trail[i].raw))
+        }
+    }
+}
+
+fn stage(s: burl.app.State, t: f32, w: f32, h: f32, mut v: ui.View<burl.app.Msg>) {
+    // A narrow window has no room for the key beside the lens, so it goes underneath.
+    let under = w < 760.0 && !(s.lens is .Folders)
+    let foot: f32 = if under { 72.0 } else { 44.0 }
+    let mh = h - foot
+    let deep = v.spring("deep", burl.rings.deep(s.segs), motion.REFLOW)
+    v.col("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("map", ui.Box { w: .Fixed(w), h: .Fixed(mh) }) { mut v =>
+            let st = burl.rings.Stage.fit(w, mh, deep)
+            // One canvas holds 256 strokes, so a busy map is spread over several.
+            let per: u64 = 250
+            let at: u64 = 0
+            while at < s.segs.len() {
+                let from = at
+                v.canvas("m$from", ui.Size.new(w, mh)) { mut c, _ =>
+                    for i in from..std.num.min<u64>(from + per, s.segs.len()) { arc(s, st, t, i, mut c) }
+                }
+                at += per
+            }
+            v.canvas("mark", ui.Size.new(w, mh)) { mut c, _ => if t > 0.98 { mark(s, st, mut c) } }
+            hub(s, st, w, mh, mut v)
+            v.rect("touch", ui.Box { w: .Fixed(w), h: .Fixed(mh) })
+            v.describe_label("Ring map of ${burl.tree.name(s.tree, burl.tree.id(s.focus))}")
+            let mask = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+            v.on_input_masked(mask) { move e =>
+                match e.kind {
+                    .Leave => if s.point is .Some(_) { .Send(.Point(.None)) } else { .Pass }
+                    .Move => point_at(s, burl.rings.hit(st, s.segs, e.x, e.y))
+                    .Down { button, .. } => press(burl.rings.hit(st, s.segs, e.x, e.y), s, button, e.x, e.y + BAR_H)
+                    _ => .Pass
+                }
+            }
+        }
+        v.col("foot", ui.Box { h: .Fixed(foot), pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(44.0), align: .Center, gap: 11.0 }) { mut v =>
+                lenses(s, mut v)
+                if !under { legend(s, mut v) }
+            }
+            if under { v.row("key", ui.Box { h: .Fixed(20.0), align: .Center, gap: 9.0 }) { mut v => legend(s, mut v) } }
+        }
+    }
+}
+
+fn point_at(s: burl.app.State, h: burl.rings.Hit) -> ui.Reply<burl.app.Msg> {
+    match h {
+        .Arc(i) => {
+            let g = s.segs[i]
+            if s.point == .Some(g.node) && s.point_rest == g.rest { .Take } else if g.rest { .Send(.PointRest(g.node)) } else { .Send(.Point(.Some(g.node))) }
+        }
+        _ => if s.point is .Some(_) { .Send(.Point(.None)) } else { .Take }
+    }
+}
+
+fn press(h: burl.rings.Hit, s: burl.app.State, button: ui.Button, x: f32, y: f32) -> ui.Reply<burl.app.Msg> {
+    match h {
+        .Hub => if button is .Left { .Send(.Up) } else { .Take }
+        .Arc(i) => {
+            let g = s.segs[i]
+            if button is .Right { return if g.rest { .Take } else { .Send(.Pop(.Item { node: g.node, x, y })) } }
+            // "Smaller items" opens the folder they're in; a file opens its own.
+            .Send(.Open(g.node))
+        }
+        .Nothing => .Take
+    }
+}
+
+fn arc(s: burl.app.State, st: burl.rings.Stage, t: f32, i: u64, mut c: ui.canvas.Ctx) {
+    let g = s.segs[i]
+    let (a0, a1, d) = s.warp.at(g, t)
+    if a1 <= a0 || d < 0.0 - 0.99 { return }
+    let r0 = st.edge(d) + 0.75
+    let r1 = st.edge(d + 1.0) - 0.75
+    if r1 <= r0 || r0 > st.r + 1.0 { return }
+    let r = (r0 + r1) * 0.5
+    // A hairline between neighbours, the same width on every ring.
+    let gap = std.num.min<f32>(0.75 / (r * 6.2831855), (a1 - a0) * 0.3)
+    let ink = burl.app.colour(s, g)
+    if t < 1.0 && i < s.was.len() {
+        let old = s.was[i]
+        ink = if old.a > 0.5 { ui.Color.mix_srgb(old, ink, t) } else { ink.with_alpha(t) }
+    }
+    if s.point is .Some(p) {
+        let on = (p == g.node && s.point_rest == g.rest) || (!s.point_rest && !g.rest && burl.tree.within(s.tree, burl.tree.id(g.node), burl.tree.id(p)))
+        if on { ink = ui.Color.mix_srgb(ink, s.skin.birch(), if p == g.node { 0.30 } else { 0.10 }) }
+        else { ink = ui.Color.mix_srgb(ink, s.skin.bg(), 0.34) }
+    }
+    let whole = a1 - a0 > 0.9995
+    c.arc(ui.canvas.Pt.new(st.cx, st.cy), r, burl.rings.radians(if whole { a0 } else { a0 + gap }), burl.rings.radians(if whole { a1 } else { a1 - gap }), ui.canvas.StrokeStyle { width: r1 - r0, ink })
+}
+
+/// A bright rim over whatever is set aside, so it's easy to see what's going.
+fn mark(s: burl.app.State, st: burl.rings.Stage, mut c: ui.canvas.Ctx) {
+    if s.aside.len() == 0 { return }
+    for g in s.segs {
+        if g.rest || !burl.app.is_aside(s, g.node) { continue }
+        let r = st.edge(g.depth.to_f32() + 1.0) - 2.2
+        c.arc(ui.canvas.Pt.new(st.cx, st.cy), r, burl.rings.radians(g.a0), burl.rings.radians(g.a1), ui.canvas.StrokeStyle { width: 3.0, ink: s.skin.birch() })
+    }
+}
+
+fn hub(s: burl.app.State, st: burl.rings.Stage, w: f32, h: f32, mut v: ui.View<burl.app.Msg>) {
+    let room = st.hub() * 1.62
+    let id = burl.tree.id(s.point ?? s.focus)
+    let focus = burl.tree.id(s.focus)
+    let whole = s.tree.bytes_of(focus, false)
+    let bytes = s.tree.bytes_of(id, false)
+    let name = burl.tree.name(s.tree, id)
+    let line = if s.point is .None { burl.text.items(s.tree.items_of(focus)) } else { "${burl.text.share(bytes, whole)} of this folder" }
+    if s.point_rest {
+        name = "Smaller items"
+        bytes = 0
+        for g in s.segs { if g.rest && g.node == id.raw { bytes = ((g.a1 - g.a0).to_f64() * whole.to_f64()).to_u64() } }
+        line = "in ${burl.tree.name(s.tree, id)}"
+    }
+    v.col("hub", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+        let nf = font(13.0, ui.FACE_MEDIUM)
+        v.text("n", fit(mut v, name, nf, room), centred(mut v, s.skin.soft(), 13.0, ui.FACE_MEDIUM))
+        v.text("b", burl.text.size(bytes), centred(mut v, s.skin.birch(), std.num.min<f32>(27.0, st.hub() * 0.34), ui.FACE_SEMIBOLD))
+        v.text("l", fit(mut v, line, font(12.0, ui.FACE_REGULAR), room), centred(mut v, s.skin.faint(), 12.0, ui.FACE_REGULAR))
+        if s.focus != 0 && s.point is .None {
+            v.text("u", "Click to go up", centred(mut v, s.skin.link(), 12.0, ui.FACE_MEDIUM))
+        } else {
+            let when = if s.point_rest { " " } else { burl.text.ago(s.survey.newest[id.raw.to_u64()].to_u64(), s.now_s) }
+            v.text("u", when, centred(mut v, s.skin.faint(), 12.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+fn lenses(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.text("by", "Colour", ink(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR))
+    v.row("lens", ui.Box { w: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(s.skin.well()), radius: 9.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+        chip(mut v, s.skin, "f", "Folder", s.lens is .Folders, .Look(.Folders))
+        chip(mut v, s.skin, "k", "Kind", s.lens is .Kinds, .Look(.Kinds))
+        chip(mut v, s.skin, "a", "Age", s.lens is .Age, .Look(.Age))
+    }
+}
+
+fn legend(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let f = ink(mut v, s.skin.soft(), 12.0, ui.FACE_REGULAR)
+    match s.lens {
+        .Folders => {}
+        .Kinds => for i in 0..burl.kinds.N { key(mut v, i, burl.kinds.NAMES[i], burl.app.kind_colour(s.skin, i), f) }
+        .Age => for i in 0..6u64 { key(mut v, i, burl.survey.AGE_NAMES[i], s.skin.age(i), f) }
+    }
+}
+
+fn key(mut v: ui.View<burl.app.Msg>, i: u64, name: str, c: ui.Color, f: ui.StyleId) {
+    v.row("k$i", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        dot(mut v, c, 9.0)
+        v.text("t", name, f)
+    }
+}
+
+fn dot(mut v: ui.View<burl.app.Msg>, c: ui.Color, d: f32) {
+    v.rect("dot", ui.Box { w: .Fixed(d), h: .Fixed(d), style: v.style(ui.Style { bg: .Some(c), radius: d * 0.5 }) })
+}
+
+fn chip(mut v: ui.View<burl.app.Msg>, skin: burl.theme.Skin, k: str, label: str, on: bool, move msg: burl.app.Msg) {
+    let st = v.style(ui.Style {
+        color: .Some(if on { skin.birch() } else { skin.soft() }), hover_color: .Some(skin.birch())
+        font: font(13.0, ui.FACE_MEDIUM), radius: 7.0, pad: ui.Insets.xy(11.0, 5.0)
+        bg: .Some(if on { skin.chosen() } else { ui.Color.clear() })
+        hover_bg: .Some(if on { skin.chosen() } else { skin.line() })
+    })
+    v.button_styled(k, label, st, move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+// List --------------------------------------------------------------------------------------------
+
+fn panel(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(s.skin.panel()), radii: .Some(ui.CornerRadii { tl: 14.0 }), pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 0.0 } }) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(s.skin.well()), hover_bg: .Some(s.skin.well()), radius: 8.0
+            color: .Some(if s.find.len() > 0 { s.skin.birch() } else { s.skin.faint() })
+            font: font(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 7.0), caret_ink: .Some(s.skin.amber())
+        })
+        v.field("find", "Search every file and folder", s.find, ui.FieldSpec { style: st, h: .Fixed(32.0) }) { move q => .Find(move q) }
+        v.on_key(.Escape, ui.Mods {}, .ClearFind)
+        let on = burl.app.searching(s)
+        v.row("filters", ui.Box { gap: 6.0 }) { mut v =>
+            narrow(mut v, s, "kind", if s.filter.kind == 0 { "Any kind" } else { burl.kinds.NAMES[s.filter.kind - 1] }, s.filter.kind > 0, .Kinds)
+            narrow(mut v, s, "size", burl.app.SIZE_NAMES[s.filter.size], s.filter.size > 0, .Sizes)
+            narrow(mut v, s, "age", burl.app.AGE_NAMES[s.filter.age], s.filter.age > 0, .Ages)
+        }
+        if on {
+            v.row("found", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("t", if s.rows.len() == 0 { "Nothing found" } else { "${burl.text.items(s.rows.len() + s.hidden)} found" }, ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+                v.space()
+                v.button_styled("x", "Clear", quiet(mut v, s.skin, true), .Unfilter)
+            }
+        } else {
+            v.row("tabs", ui.Box { gap: 1.0, style: v.style(ui.Style { bg: .Some(s.skin.well()), radius: 9.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+                chip(mut v, s.skin, "i", "Inside", s.tab is .Inside, .Show(.Inside))
+                chip(mut v, s.skin, "b", "Biggest", s.tab is .Biggest, .Show(.Biggest))
+                chip(mut v, s.skin, "w", "Quick wins", s.tab is .Wins, .Show(.Wins))
+                chip(mut v, s.skin, "g", "Grew", s.tab is .Grew, .Show(.Grew))
+                chip(mut v, s.skin, "c", "Copies", s.tab is .Copies, .Show(.Copies))
+            }
+            match s.tab {
+                .Wins => offer(s, burl.app.remade_bytes(s), "can be made again", .AddRemade, mut v)
+                .Copies => copies(s, mut v)
+                .Grew => grew(s, mut v)
+                .Inside => if s.focus == 0 { if s.unseen is .Some(u) { unseen(s, u, mut v) } }
+                _ => {}
+            }
+        }
+        v.scroll("rows-${s.tab}-${s.focus}", ui.Box { h: .Fill }) { mut v =>
+            v.col("in", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+                if s.rows.len() == 0 {
+                    v.col("none", ui.Box { pad: ui.Insets.xy(10.0, 18.0) }) { mut v =>
+                        v.text_box("t", empty(s), .Fill, .Hug, ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+                    }
+                }
+                let top: u64 = 1
+                for r in s.rows { let b = s.tree.bytes_of(burl.tree.id(r.node), false); if b > top { top = b } }
+                for i in 0..s.rows.len() { row(s, i, top, mut v) }
+                if s.hidden > 0 {
+                    v.col("more", ui.Box { pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                        v.text("t", "and ${burl.text.count(s.hidden)} smaller", ink(mut v, s.skin.faint(), 12.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many cores a scan uses, and how many Burl suggests.
+fn cores(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let n = burl.app.cores(s)
+    let most = burl.app.most_cores(s)
+    let best = burl.app.advised(s)
+    v.row("cores", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.text("h", "Cores for scanning", ink(mut v, s.skin.faint(), 13.0, ui.FACE_MEDIUM))
+        v.row("set", ui.Box { w: .Hug, gap: 2.0, align: .Center, style: v.style(ui.Style { bg: .Some(s.skin.well()), radius: 9.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+            step(mut v, s, "less", "−", "Use fewer cores", if n > 1 { .Some(n - 1) } else { .None })
+            v.row("n", ui.Box { w: .Fixed(64.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "$n of $most", ink(mut v, s.skin.birch(), 13.0, ui.FACE_MEDIUM))
+            }
+            step(mut v, s, "more", "+", "Use more cores", if n < most { .Some(n + 1) } else { .None })
+        }
+        if n == best { v.text("best", "Recommended", ink(mut v, s.skin.faint(), 13.0, ui.FACE_REGULAR)) }
+        else { v.button_styled("best", "Use $best (recommended)", quiet(mut v, s.skin), .Cores(best)) }
+    }
+}
+
+fn step(mut v: ui.View<burl.app.Msg>, s: burl.app.State, key: str, sign: str, label: str, to: Option<u64>) {
+    let st = v.style(ui.Style {
+        color: .Some(if to is .Some(_) { s.skin.birch() } else { s.skin.rest() }), font: ui.Font { align: .Center, ..font(15.0, ui.FACE_MEDIUM) }
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(if to is .Some(_) { s.skin.line() } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 }
+    })
+    v.button_box(key, sign, .Fixed(28.0), .Fixed(26.0), st, .Cores(to ?? burl.app.cores(s)))
+}
+
+fn narrow(mut v: ui.View<burl.app.Msg>, s: burl.app.State, key: str, label: str, on: bool, what: burl.app.Popup) {
+    let st = v.style(ui.Style {
+        color: .Some(if on { s.skin.ink() } else { s.skin.soft() }), font: ui.Font { align: .Center, ..font(12.0, ui.FACE_MEDIUM) }
+        bg: .Some(if on { s.skin.amber() } else { s.skin.raised() }), hover_bg: .Some(if on { s.skin.amber_hi() } else { s.skin.line() }), radius: 7.0, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 }
+    })
+    v.button_box(key, label, .Fixed(CHIP_W), .Fixed(28.0), st, .Pop(what))
+}
+
+/// One line saying what a list could gain, with a button that sets it all aside.
+fn offer(s: burl.app.State, bytes: u64, what: str, move msg: burl.app.Msg, mut v: ui.View<burl.app.Msg>) {
+    if bytes == 0 { return }
+    v.row("offer", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("t", "${burl.text.size(bytes)} $what", ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+        v.space()
+        v.button_styled("all", "Set it aside", quiet(mut v, s.skin, true), move msg)
+    }
+}
+
+fn copies(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    if s.compared { offer(s, burl.app.spare_bytes(s), "in extra copies", .AddExtras, mut v); return }
+    v.col("twins", ui.Box { gap: 12.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        if s.comparing {
+            v.text("t", if s.halt { "Stopping…" } else { "Comparing files: ${burl.text.size(s.live.bytes)} read" }, ink(mut v, s.skin.birch(), 13.0, ui.FACE_REGULAR))
+            if !s.halt { v.button_styled("stop", "Stop", quiet(mut v, s.skin, true), .StopCompare) }
+        } else {
+            v.text_box("t", "Burl can read your files to find ones over 1 MB with exactly the same contents. It keeps the oldest of each.", .Fill, .Hug, ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR))
+            v.button_styled("go", "Find identical files", loud(mut v, s.skin), .Compare)
+        }
+    }
+}
+
+fn grew(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    if s.then_s == 0 { return }
+    let now = s.tree.bytes_of(bdu.ROOT_ID, false)
+    let since = burl.text.since(s.then_s, s.now_s)
+    let line = if now >= s.then_bytes { "${burl.text.size(now - s.then_bytes)} more in all $since" } else { "${burl.text.size(s.then_bytes - now)} less in all $since" }
+    v.row("net", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v => v.text("t", line, ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR)) }
+}
+
+fn unseen(s: burl.app.State, u: burl.unseen.Unseen, mut v: ui.View<burl.app.Msg>) {
+    v.col("gap", ui.Box { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(s.skin.well()), radius: 10.0, pad: ui.Insets.xy(14.0, 12.0) })
+        v.col("unseen", ui.Box { gap: 8.0, style: st }) { mut v =>
+            v.text("t", "${burl.text.size(u.bytes)} isn't on this map", ink(mut v, s.skin.birch(), 13.0, ui.FACE_SEMIBOLD))
+            v.text_box("w", "The disk counts it as used. It may be:", .Fill, .Hug, ink(mut v, s.skin.soft(), 12.0, ui.FACE_REGULAR))
+            for i in 0..u.reasons.len() { v.text_box("r$i", u.reasons[i], .Fill, .Hug, ink(mut v, s.skin.soft(), 12.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+fn empty(s: burl.app.State) -> str {
+    if burl.app.searching(s) { return "Try fewer letters or a wider filter." }
+    match s.tab {
+        .Inside => "This folder is empty."
+        .Biggest => "No files over 1 MB."
+        .Wins => "Nothing obvious to clear. Caches, build output, installers and old downloads would show up here."
+        .Grew => if s.then_s == 0 { "Burl has just noted how big everything is. Scan again another day to see what grew." } else { "Nothing has grown by more than 5 MB." }
+        .Copies => if s.compared { "No identical files over 1 MB." } else { "" }
+    }
+}
+
+fn row(s: burl.app.State, i: u64, top: u64, mut v: ui.View<burl.app.Msg>) {
+    let r = s.rows[i]
+    let n = r.node
+    let id = burl.tree.id(n)
+    let on = s.point == .Some(n) && !s.point_rest
+    let kept = burl.app.is_aside(s, n)
+    let bytes = s.tree.bytes_of(id, false)
+    let tall = r.sub.len() > 0
+    let rh = if tall { 54.0 } else { ROW_H }
+    if r.first && i > 0 { v.rect("set$n", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(s.skin.line()) }) }) }
+    let st = v.style(ui.Style {
+        bg: .Some(if on { s.skin.raised() } else { ui.Color.clear() }), pressed_bg: .Some(s.skin.raised())
+        radius: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    })
+    v.row("r$n", ui.Box { h: .Fixed(rh), align: .Center, gap: 10.0, style: st }) { mut v =>
+        dot(mut v, burl.app.row_colour(s, n), 10.0)
+        v.col("mid", ui.Box { gap: if tall { 2.0 } else { 5.0 } }) { mut v =>
+            let f = font(13.0, if s.tree.is_dir(id) { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+            let sub = ink(mut v, s.skin.faint(), 12.0, ui.FACE_REGULAR)
+            let name = fit(mut v, if r.name.len() > 0 { r.name } else { burl.tree.name(s.tree, id) }, f, 204.0)
+            v.text("n", name, v.style(ui.Style { color: .Some(s.skin.birch()), font: f }))
+            if tall {
+                v.text_box("w", fit(mut v, r.sub, font(12.0, ui.FACE_REGULAR), 204.0), .Hug, .Fixed(17.0), sub)
+            } else {
+                let part = (bytes.to_f64() / top.to_f64()).to_f32()
+                v.rect("bar", ui.Box { w: .Fixed(std.num.max<f32>(2.0, 200.0 * part)), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(burl.app.row_colour(s, n).with_alpha(0.75)), radius: 1.5 }) })
+            }
+        }
+        v.text("s", if r.amount.len() > 0 { r.amount } else { burl.text.size(bytes) }, v.style(ui.Style { color: .Some(s.skin.soft()), font: ui.Font { tabular_digits: true, ..font(13.0, ui.FACE_REGULAR) } }))
+        let bt = v.style(ui.Style {
+            color: .Some(if kept { s.skin.ink() } else { s.skin.soft() }), hover_color: .Some(if kept { s.skin.ink() } else { s.skin.birch() })
+            bg: .Some(if kept { s.skin.amber() } else { ui.Color.clear() }), hover_bg: .Some(if kept { s.skin.amber_hi() } else { s.skin.line() })
+            font: ui.Font { align: .Center, ..font(15.0, ui.FACE_MEDIUM) }, radius: 7.0, pad: ui.Insets.zero()
+        })
+        v.button_box("add", if kept { "✓" } else { "+" }, .Fixed(28.0), .Fixed(28.0), bt, if kept { .Drop(n) } else { .Add(n) })
+        v.describe_label(if kept { "Keep ${burl.tree.name(s.tree, id)}" } else { "Set aside ${burl.tree.name(s.tree, id)}" })
+    }
+    v.on_click(.Open(n))
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Down)) { move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(.Pop(.Item { node: n, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass }
+            _ => if on { .Pass } else { .Send(.Point(.Some(n))) }
+        }
+    }
+}
+
+// Set aside ---------------------------------------------------------------------------------------
+
+fn notice(n: burl.app.Note, s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    v.row("note", ui.Box { h: .Fixed(TRAY_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        let f = font(14.0, ui.FACE_MEDIUM)
+        v.text("t", fit(mut v, n.text, f, s.w - 260.0), ink(mut v, if n.bad { s.skin.ember() } else { s.skin.birch() }, 14.0, ui.FACE_MEDIUM))
+        v.space()
+        if n.undo { v.button_styled("undo", "Undo", loud(mut v, s.skin), .PutBack) }
+        v.button_styled("ok", if n.undo { "Done" } else { "OK" }, quiet(mut v, s.skin), .Dismiss)
+    }
+}
+
+fn aside(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
+    let n = s.aside.len()
+    let size = burl.text.size(burl.app.aside_bytes(s))
+    v.row("in", ui.Box { h: .Fixed(TRAY_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        if s.asking {
+            v.text("q", "Move ${burl.text.items(n)} ($size) to the Trash?", ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD))
+            v.space()
+            v.button_styled("no", "Cancel", quiet(mut v, s.skin), .CancelTrash)
+            v.button_styled("yes", "Move to Trash", loud(mut v, s.skin), .TrashNow)
+        } else {
+            v.text("t", "Set aside: $size", ink(mut v, s.skin.birch(), 15.0, ui.FACE_SEMIBOLD))
+            v.spacer("g", .Fixed(4.0), .Fixed(1.0))
+            let room = ((s.w - 520.0) / 170.0).to_u64()
+            let show = if room > n { n } else { room }
+            for i in 0..show {
+                let x = s.aside[i]
+                v.button_styled("x$x", "${fit(mut v, burl.tree.name(s.tree, burl.tree.id(x)), font(13.0, ui.FACE_MEDIUM), 116.0)}  ×", quiet(mut v, s.skin), .Drop(x))
+            }
+            if n > show { v.text("m", "+${n - show} more", ink(mut v, s.skin.soft(), 13.0, ui.FACE_REGULAR)) }
+            v.space()
+            v.button_styled("clear", "Keep all", quiet(mut v, s.skin), .DropAll)
+            v.button_styled("bin", "Move to Trash…", loud(mut v, s.skin), .AskTrash)
+        }
+    }
+}

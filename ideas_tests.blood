@@ -1,0 +1,160 @@
+namespace burl.tests
+
+test "copies: only true twins, oldest first, and never the last one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_copies")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        for d in ["a", "b", "c", "node_modules"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        let body = "x".repeat(1_500_000)
+        std.sys.write_text("$root/a/one.bin", body)?
+        std.sys.write_text("$root/b/two.bin", body)?
+        std.sys.write_text("$root/c/three.bin", body)?
+        // Same size and same ends, different in the middle.
+        std.sys.write_text("$root/c/near.bin", "${"x".repeat(750_000)}y${"x".repeat(749_999)}")?
+        std.sys.write_text("$root/node_modules/four.bin", body)?
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["$root/a/one.bin", "$root/a/same.bin"], ..std.sys.command("ln") })?
+        std.sys.Fs.set_times("$root/c/three.bin", .At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } }, .At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } })?
+        let t = scan(root)
+        let cands = burl.copies.candidates(t, "/home/ada")
+        let prog = bdu.SlowProgress.new(1, 0, bdu.SLOW_SCAN_INTERVAL_NS, true)
+        let groups = burl.copies.compare(cands.clone(), prog)
+        bdu.SlowProgress.close(move prog)
+        // Stopping part-way reports nothing, rather than a list that looks complete.
+        let stopped = bdu.SlowProgress.new(1, 0, bdu.SLOW_SCAN_INTERVAL_NS, true)
+        stopped.cancel()
+        assert burl.copies.compare(cands, stopped).len() == 0
+        bdu.SlowProgress.close(move stopped)
+        assert groups.len() == 1
+        // Files with two names have no date in the scan, which mustn't pass for a very old one.
+        assert burl.tree.changed(t, find(t, "one.bin")) == 0
+        assert burl.tree.changed(t, find(t, "two.bin")) > 1_500_000_000
+        assert groups[0].nodes.len() == 3
+        assert groups[0].nodes[0] == find(t, "three.bin").raw
+        assert groups[0].spare() == 3_000_000
+
+        let s = burl.app.State { home: "/home/ada" }
+        let ids = groups[0].nodes.clone()
+        let sv = burl.survey.take(t, 2_000_000_000)
+        burl.app.arrive(mut s, burl.app.Scan { tree: t, survey: sv })
+        burl.app.compared(mut s, groups, s.gen + 1)
+        assert !s.compared
+        s.copies = [burl.copies.Group { size: 1_500_000, nodes: ids.clone() }]
+        s.compared = true
+        burl.app.on(mut s, .Show(.Copies))
+        assert s.rows.len() == 3
+        assert burl.app.spare_bytes(s) == 3_000_000
+        burl.app.on(mut s, .AddExtras)
+        assert s.aside.len() == 2
+        assert burl.app.spare_bytes(s) == 0
+        burl.app.on(mut s, .Add(ids[0]))
+        assert s.aside.len() == 2
+        assert s.note is .Some(_)
+    }
+}
+
+test "what grew names the folder that explains it, and survives a second look" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_grew")?
+        let data = std.os.temp_dir("/tmp", "burl_data")?
+        defer { for p in [root, data] { std.sys.Fs.remove_tree(p) catch { std.sys.IoError { .. } => {} } } }
+        std.sys.Fs.make_dir_all("$root/work/logs")?
+        std.sys.Fs.make_dir_all("$root/many")?
+        std.sys.write_text("$root/work/logs/app.log", "x".repeat(2_000_000))?
+        std.sys.write_text("$root/work/still.bin", "x".repeat(9_000_000))?
+        let day: u64 = 86400
+        assert burl.past.load(data, root, day * 10) is .None
+        burl.past.save(data, scan(root), day * 10)?
+        // Looking again the same evening doesn't replace the record.
+        burl.past.save(data, scan(root), day * 10 + 60)?
+        assert std.sys.Fs.list(data)?.len() == 1
+
+        std.sys.write_text("$root/work/logs/app.log", "x".repeat(22_000_000))?
+        for i in 0..5u64 { std.sys.write_text("$root/many/$i.bin", "x".repeat(2_000_000))? }
+        let t = scan(root)
+        let p = burl.past.load(data, root, day * 12) ?? { assert false; return }
+        assert p.when_s == day * 10
+        let g = burl.past.grown(t, p)
+        assert g.len() == 2
+        assert t.name_of(burl.tree.id(g[0].node)) == "app.log"
+        assert !g[0].fresh && g[0].by >= 19_900_000 && g[0].by <= 20_100_000
+        assert t.name_of(burl.tree.id(g[1].node)) == "many"
+        // Two days on it's written down, and an hour later the older record is still the one used.
+        burl.past.save(data, t, day * 12)?
+        assert std.sys.Fs.list(data)?.len() == 2
+        let again = burl.past.load(data, root, day * 12 + 3600) ?? { assert false; return }
+        assert again.when_s == day * 10
+        // Old records are cleared out.
+        for i in 0..9u64 { burl.past.save(data, t, day * (14 + i))? }
+        assert std.sys.Fs.list(data)?.len() == 6
+    }
+}
+
+test "filters narrow by kind, size and age together" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_filter")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        std.sys.write_text("$root/new.mov", "x".repeat(12_000_000))?
+        std.sys.write_text("$root/old.mov", "x".repeat(11_000_000))?
+        std.sys.write_text("$root/old.zip", "x".repeat(13_000_000))?
+        std.sys.write_text("$root/small.mov", "x")?
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } }
+        for f in ["old.mov", "old.zip"] { std.sys.Fs.set_times("$root/$f", old, old)? }
+        let t = scan(root)
+        let now = (std.sys.Fs.stat_os(std.path.OsPath.from_str("$root/new.mov"))?.modified.ns / 1_000_000_000).to_u64()
+        let sv = burl.survey.take(t, now)
+        let s = burl.app.State { home: "/home/ada", now_s: now }
+        burl.app.arrive(mut s, burl.app.Scan { tree: t, survey: sv })
+        burl.app.on(mut s, .ByKind(1))
+        assert s.rows.len() == 3
+        burl.app.on(mut s, .BySize(1))
+        assert s.rows.len() == 2
+        burl.app.on(mut s, .ByAge(4))
+        assert s.rows.len() == 1
+        assert s.tree.name_of(burl.tree.id(s.rows[0].node)) == "old.mov"
+        burl.app.on(mut s, .ByAge(1))
+        assert s.tree.name_of(burl.tree.id(s.rows[0].node)) == "new.mov"
+        burl.app.on(mut s, .Unfilter)
+        assert !burl.app.searching(s)
+        assert s.rows.len() == 4
+    }
+}
+
+test "hidden space is only mentioned when there's a real gap" {
+    let gb: u64 = 1_000_000_000
+    assert burl.unseen.explain(100 * gb, 99 * gb, 0, 0, false) is .None
+    assert burl.unseen.explain(gb, 2 * gb, 0, 0, true) is .None
+    let u = burl.unseen.explain(500 * gb, 440 * gb, 3, 2, true) ?? { assert false; return }
+    assert u.bytes == 60 * gb
+    assert u.reasons.len() == 3
+    assert u.reasons[0] == "3 folders couldn't be read. Giving Burl Full Disk Access shows them."
+    assert u.reasons[1].starts_with("2 snapshots of this disk")
+    assert burl.unseen.count_snapshots("Snapshots for disk /:\ncom.apple.TimeMachine.2026-01-02-030405.local\ncom.apple.TimeMachine.2026-01-03-030405.local\n") == 2
+}
+
+test "a menu closes on the next action, and Escape clears nothing else" {
+    let s = burl.app.State { find: "cat" }
+    burl.app.on(mut s, .Pop(.Kinds))
+    burl.app.on(mut s, .Tick)
+    assert s.popup is .Some(_)
+    burl.app.on(mut s, .ClearFind)
+    assert s.popup is .None
+    assert s.find == "cat"
+}
+
+test "cores: recommended by default, and always within what the computer has" {
+    let s = burl.app.State { has_cores: 8 }
+    assert burl.app.cores(s) == 8
+    burl.app.on(mut s, .Cores(3))
+    assert burl.app.cores(s) == 3
+    burl.app.on(mut s, .Cores(0))
+    assert burl.app.cores(s) == 1
+    // Back on the recommendation, it follows whatever computer it's on.
+    burl.app.on(mut s, .Cores(8))
+    assert s.cores == 0
+    s.has_cores = 64
+    assert burl.app.cores(s) == 32
+    // A setting saved on a bigger computer still fits a smaller one.
+    s.cores = 20
+    s.has_cores = 4
+    assert burl.app.cores(s) == 4
+}

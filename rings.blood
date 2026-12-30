@@ -1,0 +1,168 @@
+/// The ring map's geometry: which arcs to draw, how they move between folders, and what is under
+/// the pointer. Angles are fractions of a turn, clockwise from the top.
+namespace burl.rings
+
+pub const DEPTH: u64 = 6
+/// Room for every arc a map can hold, so a folder of a million files still draws in one frame.
+pub const MAX_SEGS: u64 = 1400
+
+const TAU: f32 = 6.2831855
+/// Growth rings get thinner toward the bark.
+const WIDTHS: [f32; 6] = [1.30, 1.15, 1.0, 0.84, 0.70, 0.56]
+
+@derive(Copy, Eq, Show)
+pub struct Seg {
+    pub node: u32
+    pub depth: u8
+    pub a0: f32
+    pub a1: f32
+    /// Rank of the first-ring ancestor by size.
+    pub branch: u16
+    /// Rank among its siblings.
+    pub rank: u16
+    /// Stands for everything in `node` too small to draw.
+    pub rest: bool = false
+    pub dir: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stage {
+    pub cx: f32
+    pub cy: f32
+    pub r: f32
+    /// How many rings share the space. A fraction while it's changing.
+    pub rings: f32 = 6.0
+}
+
+pub fn Stage.fit(w: f32, h: f32, rings: f32 = 6.0) -> Stage {
+    let side = if w < h { w } else { h }
+    Stage { cx: w * 0.5, cy: h * 0.5, r: ui.nonneg_f32(side * 0.5 - 18.0), rings }
+}
+
+pub fn Stage.hub(s: Stage) -> f32 { s.r * 0.29 }
+
+/// The inner radius of ring `d`. Fractions fall between rings, and `DEPTH` is the outer edge.
+pub fn Stage.edge(s: Stage, d: f32) -> f32 {
+    let hub = s.hub()
+    if d <= 0.0 { return ui.nonneg_f32(hub + d * hub) }
+    hub + (s.r - hub) * reach(d) / reach(s.rings)
+}
+
+/// The width of the first `d` rings, in units of a middling ring.
+fn reach(d: f32) -> f32 {
+    let left = d
+    let sum: f32 = 0.0
+    for w in WIDTHS {
+        if left <= 0.0 { break }
+        sum += if left < 1.0 { w * left } else { w }
+        left -= 1.0
+    }
+    // Past the last ring, so arcs flying out during a zoom keep moving.
+    if left > 0.0 { sum + left * WIDTHS[5] } else { sum }
+}
+
+/// Rings needed to show `segs`: never fewer than three, so a flat folder isn't one fat band.
+pub fn deep(segs: [Seg]) -> f32 {
+    let n: u8 = 3
+    for i in 0..segs.len { let d = segs[i].depth + 1; if d > n { n = d } }
+    n.to_f32()
+}
+
+/// How the last map sits inside the new one. Going into a folder starts with its old arc and
+/// opens to a full turn; going up runs the same sum the other way.
+@derive(Copy, Eq, Show)
+pub struct Warp { pub a0: f32 = 0.0, pub scale: f32 = 1.0, pub shift: f32 = 0.0 }
+
+pub fn Warp.into(from: Seg) -> Warp {
+    Warp { a0: from.a0, scale: from.a1 - from.a0, shift: from.depth.to_f32() + 1.0 }
+}
+
+/// `child` is where the old folder sits in the new map.
+pub fn Warp.out_of(child: Seg) -> Warp {
+    let span = child.a1 - child.a0
+    if span < 0.0005 { return Warp {} }
+    Warp { a0: 0.0 - child.a0 / span, scale: 1.0 / span, shift: 0.0 - (child.depth.to_f32() + 1.0) }
+}
+
+/// One arc at time `t`, where 0 is the old view and 1 is at rest: `(a0, a1, depth)`.
+pub fn Warp.at(w: Warp, g: Seg, t: f32) -> (f32, f32, f32) {
+    let k = 1.0 - t
+    let scale = 1.0 + (w.scale - 1.0) * k
+    let off = w.a0 * k
+    (ui.clamp01(off + g.a0 * scale), ui.clamp01(off + g.a1 * scale), g.depth.to_f32() + w.shift * k)
+}
+
+/// The arcs for `focus` and what is under it, biggest first and never more than `MAX_SEGS`.
+pub fn build(t: bdu.Tree, focus: bdu.NodeId) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    if t.is_dir(focus) && t.bytes_of(focus, false) > 0 { grow(t, focus, 0, 0.0, 1.0, 0, mut out) }
+    trim(out)
+}
+
+/// Leaves off the outer rings that hold only a sliver or two, so the rest can be larger.
+fn trim(segs: Vec<Seg>) -> Vec<Seg> {
+    let cover: [f32; 6] = [0.0; 6]
+    for g in segs { cover[g.depth.to_u64()] += g.a1 - g.a0 }
+    let keep: u64 = DEPTH
+    while keep > 3 && cover[keep - 1] < 0.03 { keep -= 1 }
+    [g for g in segs if g.depth.to_u64() < keep]
+}
+
+fn grow(t: bdu.Tree, dir: bdu.NodeId, depth: u64, a0: f32, a1: f32, branch: u16, mut out: Vec<Seg>) {
+    let total = t.bytes_of(dir, false)
+    if depth >= DEPTH || total == 0 { return }
+    // Arcs thinner than about 4 points on a typical window are folded into "smaller items".
+    let least: f32 = 0.0066 / (1.0 + depth.to_f32() * 0.42)
+    let at = a0
+    let span = a1 - a0
+    let small: u64 = 0
+    let drawn: u64 = 0
+    let kids = burl.tree.kids(t, dir)
+    for i in 0..kids.len() {
+        let id = kids[i]
+        let bytes = t.bytes_of(id, false)
+        let w = (bytes.to_f64() / total.to_f64()).to_f32() * span
+        if w < least || out.len() + 2 >= MAX_SEGS {
+            for j in i..kids.len() { small += t.bytes_of(kids[j], false) }
+            break
+        }
+        let br: u16 = if depth == 0 { (i % 65535).to_u16() } else { branch }
+        let is_dir = t.is_dir(id)
+        out.push(Seg {
+            node: id.raw, depth: depth.to_u8(), a0: at, a1: at + w
+            branch: br, rank: (i % 65535).to_u16(), dir: is_dir
+        })
+        if is_dir { grow(t, id, depth + 1, at, at + w, br, mut out) }
+        at += w
+        drawn += 1
+    }
+    // A folder of nothing but small things says so by having no ring outside it.
+    if drawn == 0 && depth > 0 { return }
+    let w = (small.to_f64() / total.to_f64()).to_f32() * span
+    if w >= least * 0.5 && out.len() < MAX_SEGS {
+        out.push(Seg { node: dir.raw, depth: depth.to_u8(), a0: at, a1: at + w, branch, rank: 0, rest: true })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hit { Nothing, Hub, Arc(u64) }
+
+/// What lies under `(x, y)` when the map is at rest.
+pub fn hit(s: Stage, segs: [Seg], x: f32, y: f32) -> Hit {
+    let dx = x - s.cx
+    let dy = y - s.cy
+    let r = std.f32.sqrt(dx * dx + dy * dy)
+    if r < s.hub() - 3.0 { return .Hub }
+    if r > s.r { return .Nothing }
+    let a = std.f32.atan2(dx, 0.0 - dy) / TAU
+    if a < 0.0 { a += 1.0 }
+    for i in 0..segs.len {
+        let g = segs[i]
+        let d = g.depth.to_f32()
+        if a >= g.a0 && a < g.a1 && r >= s.edge(d) && r < s.edge(d + 1.0) { return .Arc(i) }
+    }
+    .Nothing
+}
+
+/// A fraction of a turn as the angle the canvas wants.
+pub fn radians(a: f32) -> f32 { a * TAU - TAU * 0.25 }

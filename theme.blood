@@ -1,0 +1,48 @@
+/// Burl's colours. By night the window is a forest and the rings are its heartwood; by day it is
+/// pale birch.
+namespace burl.theme
+
+@derive(Copy, Eq, Show)
+pub enum Skin { Night, Day }
+
+fn pick(k: Skin, night: u32, day: u32) -> ui.Color { ui.Color.from_rgb(if k is .Night { night } else { day }, 1.0) }
+
+pub fn Skin.bg(k: Skin) -> ui.Color { pick(k, 0x0e1a19, 0xf3eee2) }
+pub fn Skin.well(k: Skin) -> ui.Color { pick(k, 0x0a1413, 0xe7dfce) }
+pub fn Skin.panel(k: Skin) -> ui.Color { pick(k, 0x152523, 0xfaf7f0) }
+pub fn Skin.raised(k: Skin) -> ui.Color { pick(k, 0x1f3431, 0xe9e1d0) }
+pub fn Skin.line(k: Skin) -> ui.Color { pick(k, 0x2a433f, 0xd6cbb6) }
+pub fn Skin.birch(k: Skin) -> ui.Color { pick(k, 0xf3eedf, 0x1f2c28) }
+pub fn Skin.soft(k: Skin) -> ui.Color { pick(k, 0xb4c4bb, 0x46574f) }
+pub fn Skin.faint(k: Skin) -> ui.Color { pick(k, 0x84998f, 0x5f7067) }
+pub fn Skin.amber(k: Skin) -> ui.Color { pick(k, 0xffb961, 0xf0a63c) }
+pub fn Skin.amber_hi(k: Skin) -> ui.Color { pick(k, 0xffcb88, 0xf7b657) }
+pub fn Skin.ember(k: Skin) -> ui.Color { pick(k, 0xf0806a, 0xab3a25) }
+pub fn Skin.ink(k: Skin) -> ui.Color { pick(k, 0x1b1408, 0x1b1408) }
+pub fn Skin.rest(k: Skin) -> ui.Color { pick(k, 0x2f4843, 0xcdc7b5) }
+/// The chosen one of a set of tabs.
+pub fn Skin.chosen(k: Skin) -> ui.Color { pick(k, 0x1f3431, 0xfffdf8) }
+/// Amber dark enough to read as text.
+pub fn Skin.link(k: Skin) -> ui.Color { pick(k, 0xffb961, 0x8a4f08) }
+/// What outer rings lean toward.
+pub fn Skin.lift(k: Skin) -> ui.Color { pick(k, 0xf3eedf, 0xfffaf0) }
+
+const HUES: [u32; 8] = [
+    0xf2a65au32, 0xe5735cu32, 0xcf5f86u32, 0x9a72c4u32,
+    0x6a8fe0u32, 0x3fa9b8u32, 0x5cb07bu32, 0xb9bd5bu32,
+]
+
+const DAY_HUES: [u32; 8] = [
+    0xdb8431, 0xd05640, 0xb9476f, 0x8159b0,
+    0x4c73cb, 0x23909f, 0x3f9660, 0x9a9e35,
+]
+
+/// The colour of the `i`th largest folder.
+pub fn Skin.hue(k: Skin, i: u64) -> ui.Color { pick(k, HUES[i % 8], DAY_HUES[i % 8]) }
+
+const AGES: [u32; 6] = [0xf6d58bu32, 0xeda75fu32, 0xd17a5cu32, 0xa25a6bu32, 0x6b4c76u32, 0x46426au32]
+
+const DAY_AGES: [u32; 6] = [0xe9b949, 0xdc8a3b, 0xc05c40, 0x924558, 0x5f416b, 0x383559]
+
+/// The colour of an age step, from fresh (0) to untouched for years (5).
+pub fn Skin.age(k: Skin, i: u64) -> ui.Color { pick(k, AGES[if i > 5 { 5 } else { i }], DAY_AGES[if i > 5 { 5 } else { i }]) }

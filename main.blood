@@ -1,0 +1,277 @@
+/// The window loop, and the background work it starts.
+namespace burl
+
+struct Item { raw: std.bytes.Bytes, node: u32, bytes: u64, dir: bool, name: str }
+
+enum Work {
+    Scan(str)
+    Trash(Vec<Item>)
+    PutBack(Vec<burl.trash.Moved>)
+    Reveal(std.bytes.Bytes)
+    Peek(std.bytes.Bytes)
+    Compare { cands: Vec<burl.copies.Cand>, gen: u64 }
+    Save { file: str, text: str }
+    Disks
+}
+
+enum Done {
+    Compared { groups: Vec<burl.copies.Group>, gen: u64 }
+    Scanned { scan: burl.app.Scan, whole: bool, errno: i32 }
+    Trashed { moved: Vec<burl.trash.Moved>, failed: Vec<str> }
+    Returned { nodes: Vec<u32>, left: Vec<burl.trash.Moved>, why: str }
+    Disks { disks: Vec<burl.disks.Disk>, system: burl.theme.Skin }
+    Nothing
+    Failed { why: str }
+}
+
+/// One pass of the window: draw, wait, handle input. `false` once it's closed.
+fn turn(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.State) -> bool needs { ui.WindowHost } {
+    r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Burl", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size.new(1180.0, 760.0), min: .Some(ui.Size.new(920.0, 560.0)) }
+            })
+            sh.on_change { w => .Resize(w.w, w.h) }
+            if s.busy { sh.every("tick", std.time.millis(80), .Tick) }
+        },
+        { _, s, mut v => burl.view.draw(s, mut v) },
+        { mut s, move m, mut _cmds => burl.app.on(mut s, move m) })
+}
+
+fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s: u64, start_ns: u64, plan: walk.FdPlan, prog: bdu.SlowProgress, done: std.sync.WaitFlag) -> Done
+    needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process }
+{
+    defer done.notify_all()
+    match job {
+        .Scan(path) => {
+            let opts = bdu.ScanOpts { one_file_system: true, exclude_kernfs: true, ..bdu.ScanOpts.default() }
+            let (tree, sc) = bdu.run_tree_scan_bg<bdu.NoOpenHook>(path, opts, start_ns, plan, prog, bdu.NoOpenHook {}, done)
+            let whole = !sc.is_active()
+            let survey = burl.survey.take(tree, now_s)
+            let grown: Vec<burl.past.Grown> = []
+            let then_s: u64 = 0
+            let then_bytes: u64 = 0
+            let unseen: Option<burl.unseen.Unseen> = .None
+            if whole && sc.root_errno == 0 && !bdu.SlowProgress.is_cancelled(prog) {
+                if burl.past.load(data, tree.root_path, now_s) is .Some(p) {
+                    grown = burl.past.grown(tree, p)
+                    then_s = p.when_s
+                    then_bytes = p.total
+                }
+                // Without a record, only "what grew" goes missing next time.
+                burl.past.save(data, tree, now_s) catch { std.sys.IoError { .. } => {} }
+                unseen = burl.unseen.look(tree.root_path, tree.bytes_of(bdu.ROOT_ID, false), tree.error_count, mac)
+            }
+            .Scanned { scan: burl.app.Scan { tree, survey, grown, then_s, then_bytes, unseen }, whole, errno: sc.root_errno }
+        }
+        .Trash(items) => {
+            let moved: Vec<burl.trash.Moved> = []
+            let failed: Vec<str> = []
+            for it in items {
+                try {
+                    moved.push(burl.trash.send(it.raw.view_of(), it.node, it.bytes, it.dir, home, uid, if mac { .Mac } else { .Desktop }, stamp)?)
+                } catch { why => failed.push("${it.name}: ${why.text()}") }
+            }
+            .Trashed { moved, failed }
+        }
+        .PutBack(items) => {
+            let nodes: Vec<u32> = []
+            let left: Vec<burl.trash.Moved> = []
+            let why = ""
+            for m in items {
+                try { burl.trash.put_back(m)?; nodes.push(m.node) } catch { e => { why = e.text(); left.push(m.clone()) } }
+            }
+            .Returned { nodes, left, why }
+        }
+        .Reveal(raw) => {
+            let path = std.path.OsPath.from_bytes(raw.view_of())
+            let text = path.to_str() catch { std.Malformed { .. } => return .Failed { why: "Can't show a file whose name isn't valid text" } }
+            let dir = std.path.parent(text) catch { NotFound => "/" }
+            let cmd = if mac { std.sys.Command { args: ["-R", text], timeout_ns: 5_000_000_000, ..std.sys.command("open") } }
+                else { std.sys.Command { args: [dir], timeout_ns: 5_000_000_000, ..std.sys.command("xdg-open") } }
+            let ok = try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+            if ok { .Nothing } else { .Failed { why: "Couldn't open your file manager" } }
+        }
+        .Peek(raw) => {
+            let text = std.path.OsPath.from_bytes(raw.view_of()).to_str() catch { std.Malformed { .. } => return .Failed { why: "Can't open a file whose name isn't valid text" } }
+            // The preview stays up on its own, so Burl doesn't wait for it to close.
+            let script = if mac { "qlmanage -p \"$0\" >/dev/null 2>&1 &" } else { "command -v xdg-open >/dev/null || exit 1; xdg-open \"$0\" >/dev/null 2>&1 &" }
+            let cmd = std.sys.Command { args: ["-c", script, text.clone()], timeout_ns: 5_000_000_000, ..std.sys.command("/bin/sh") }
+            let ok = try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+            if ok { .Nothing } else { .Failed { why: "Couldn't open that file" } }
+        }
+        .Compare { cands, gen } => .Compared { groups: burl.copies.compare(cands.clone(), prog), gen }
+        .Save { file, text } => {
+            let ok = try { std.sys.Fs.make_dir_all(data)?; std.sys.write_text("$data/$file", text.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if ok { .Nothing } else { .Failed { why: "Couldn't save that setting for next time" } }
+        }
+        .Disks => .Disks { disks: burl.disks.list(mac), system: system_skin(mac) }
+    }
+}
+
+/// Whether the computer is set to light or dark. Dark when it doesn't say.
+fn system_skin(mac: bool) -> burl.theme.Skin needs { std.sys.Process } {
+    let cmd = if mac { std.sys.Command { args: ["read", "-g", "AppleInterfaceStyle"], timeout_ns: 2_000_000_000, ..std.sys.command("defaults") } }
+        else { std.sys.Command { args: ["get", "org.gnome.desktop.interface", "color-scheme"], timeout_ns: 2_000_000_000, ..std.sys.command("gsettings") } }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Night }
+    // A Mac in light mode has no such setting at all, and says so by failing.
+    if mac { return if out.stdout.contains("Dark") { .Night } else { .Day } }
+    if out.stdout.contains("light") || out.stdout.contains("default") { .Day } else { .Night }
+}
+
+fn prepare(mut s: burl.app.State, job: burl.app.Job) -> Work needs { std.sys.Fs } {
+    match job {
+        .Scan(p) => {
+            let real = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
+            // On a Mac `/` holds only macOS, and a scan won't cross to the volume with everything else.
+            .Scan(if s.mac && real == "/" { burl.trash.MAC_DATA } else { real })
+        }
+        .Peek(raw) => .Peek(raw.clone())
+        .Compare => .Compare { cands: if s.halt { [] } else { burl.copies.candidates(s.tree, s.home) }, gen: s.gen }
+        .SaveLook => .Save { file: "look.txt", text: match s.look { .System => "system", .Light => "light", .Dark => "dark" } }
+        .SaveCores => .Save { file: "cores.txt", text: "${s.cores}" }
+        .Trash => {
+            let items: Vec<Item> = []
+            for n in s.aside {
+                let id = burl.tree.id(n)
+                items.push(Item { raw: burl.tree.raw_path(s.tree, id), node: n, bytes: s.tree.bytes_of(id, false), dir: s.tree.is_dir(id), name: burl.tree.name(s.tree, id) })
+            }
+            .Trash(items)
+        }
+        .PutBack => .PutBack(std.mem.replace(mut s.moved, []))
+        .Reveal(raw) => .Reveal(raw.clone())
+        .Disks => .Disks
+    }
+}
+
+fn finish(mut s: burl.app.State, move d: Done) {
+    match move d {
+        .Scanned { scan, whole, errno } => {
+            let path = std.mem.replace(mut s.scanning, "")
+            if errno != 0 { burl.app.say(mut s, "Can't open $path: ${(std.os.Errno { code: errno }).message()}", true) }
+            // A stopped scan can still call itself done, and its totals would be wrong.
+            else if s.stop { s.jobs.push(.Disks) }
+            else if whole { burl.app.arrive(mut s, move scan) }
+            else { burl.app.say(mut s, "The scan of $path didn't finish", true) }
+        }
+        .Trashed { moved, failed } => burl.app.trashed(mut s, move moved, failed)
+        .Returned { nodes, left, why } => burl.app.returned(mut s, nodes, move left, why)
+        .Disks { disks, system } => { s.disks = disks; s.system = system; burl.app.dress(mut s) }
+        .Compared { groups, gen } => burl.app.compared(mut s, move groups, gen)
+        .Nothing => {}
+        .Failed { why } => burl.app.say(mut s, why, true)
+    }
+}
+
+fn clock() -> (u64, str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let stamp = try { std.time.format_civil(std.time.local(now)?, "%Y-%m-%dT%H:%M:%S") } catch { std.sys.IoError { .. } => "1970-01-01T00:00:00" }
+    ((now.ns / 1_000_000_000).to_u64(), stamp)
+}
+
+/// Copies whatever a menu asked for.
+fn flush_clip(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.State) needs { ui.WindowHost } {
+    let .Some(text) = s.clip.clone() else { return }
+    s.clip = .None
+    let ok = false
+    let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.clipboard_write(text) }
+    burl.app.say(mut s, if ok { "Copied $text" } else { "Couldn't copy the path" }, !ok)
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Runs one job off the window's thread while the window keeps going. `false` once it's closed.
+fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.State, job: Work) -> bool
+    needs { ui.WindowHost, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let (now_s, stamp) = clock()
+    s.now_s = now_s
+    let start = std.perf.now_ns()
+    let plan = walk.compute_fd_plan_reserved(burl.app.cores(s), 48)
+    let prog = bdu.SlowProgress.new(plan.workers, start, bdu.SLOW_SCAN_INTERVAL_NS, true)
+    let done = std.sync.WaitFlag.new()
+    let home = s.home.clone()
+    let uid = s.uid.clone()
+    let data = s.data.clone()
+    let mac = s.mac
+    s.busy = true
+    s.moving = job is .Trash(_) | .PutBack(_)
+    let open = true
+    let got = scope {
+        let t = fork { work(job, home, uid, data, mac, stamp, now_s, start, plan, prog, done) }
+        while open && !std.tasks.Task.is_finished(t) {
+            if !turn(mut r, mut s) { open = false; break }
+            let (files, dirs, bytes) = prog.live()
+            s.live = burl.app.Live { files, dirs, bytes }
+            if s.clip is .Some(_) { flush_clip(mut r, mut s) }
+            if s.stop && job is .Scan(_) || s.halt && job is .Compare { .. } { prog.cancel() }
+        }
+        if !open {
+            prog.cancel()
+            // A worker stuck on a dead network drive can't be woken, so don't make the person wait.
+            if job is .Scan(_) && !done.wait_timeout(1_500_000_000) { std.os.exit(0) }
+        }
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.WaitFlag.close(move done)
+    bdu.SlowProgress.close(move prog)
+    s.busy = false
+    s.moving = false
+    finish(mut s, move got)
+    r.invalidate(ui.app.MAIN)
+    open
+}
+
+fn start(home: str, args: Vec<str>) -> burl.app.State needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let id = std.sys.Command { args: ["-u"], timeout_ns: 2_000_000_000, ..std.sys.command("id") }
+    let uid = try { std.sys.Process.run_status(id)?.stdout.trim() } catch { std.sys.IoError { .. } => "" }
+    let s = burl.app.State { home: home.clone(), uid, mac: std.os.target() is .MacOs }
+    s.data = if s.mac { "$home/Library/Application Support/Burl" } else { "$home/.local/share/burl" }
+    let saved = std.sys.Fs.read_text("${s.data}/look.txt") catch { _ => "" }
+    saved = saved.trim().clone()
+    s.look = if saved == "light" { .Light } else if saved == "dark" { .Dark } else { .System }
+    s.has_cores = std.os.cpu_count()
+    // Anything but a number means the recommended amount.
+    let few = std.sys.Fs.read_text("${s.data}/cores.txt") catch { _ => "0" }
+    s.cores = std.num.parse_u64(few.trim()) catch { _ => 0 }
+    s.system = system_skin(s.mac)
+    burl.app.dress(mut s)
+    for p in [home.clone(), "$home/Downloads", "$home/Documents", "$home/Desktop", "$home/Library"] {
+        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } { s.places.push(p.clone()) }
+    }
+    s.jobs.push(.Disks)
+    if args.len() > 0 {
+        let p = std.sys.Fs.resolve(args[0]) catch { std.sys.IoError { .. } => args[0].clone() }
+        burl.app.on(mut s, .Scan(p))
+    }
+    s
+}
+
+fn choose(mut s: burl.app.State) needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, prompt: .Some("Scan") }
+    let got = ui.desktop.open_files(opts) catch { _ => { burl.app.say(mut s, "Couldn't open the folder picker", true); return } }
+    if got is .Some(paths) { if paths.len() > 0 { burl.app.on(mut s, .Scan(paths[0].clone())) } }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live
+        std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live
+    } {
+        let s = start(std.sys.Env.var("HOME") ?? "/", std.os.args())
+        let r = ui.app.Runner.open<ui.app.Main, burl.app.Msg>()
+        defer r.close()
+        let open = true
+        while open {
+            if s.clip is .Some(_) { flush_clip(mut r, mut s) }
+            if s.pick { s.pick = false; choose(mut s) }
+            if s.jobs.len() > 0 {
+                let next = s.jobs.remove(0) catch { std.NotFound { .. } => .Disks }
+                let job = prepare(mut s, next)
+                open = run_job(mut r, mut s, job)
+            } else {
+                open = turn(mut r, mut s)
+            }
+        }
+        if r.open_error_count() > 0 { 2 } else { 0 }
+    }
+}

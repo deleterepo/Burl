@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>Burl</string>
+	<key>CFBundleDisplayName</key><string>Burl</string>
+	<key>CFBundleIdentifier</key><string>local.burl.app</string>
+	<key>CFBundleExecutable</key><string>burl</string>
+	<key>CFBundleIconFile</key><string>Burl</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>0.2.0</string>
+	<key>CFBundleVersion</key><string>2</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSDesktopFolderUsageDescription</key><string>Burl measures what's on your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>Burl measures what's in Documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>Burl measures what's in Downloads.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>Burl measures what's on external disks you choose to scan.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>Burl measures what's on network disks you choose to scan.</string>
+</dict>
+</plist>

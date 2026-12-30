@@ -1,0 +1,673 @@
+/// Burl's state, and what each click does to it. Nothing here touches the disk: work that does is
+/// queued as a [[Job]] for `burl.main` to run in the background.
+namespace burl.app
+
+@derive(Copy, Eq, Show)
+pub enum Lens { Folders, Kinds, Age }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Inside, Biggest, Wins, Grew, Copies }
+
+pub enum Job {
+    Scan(str)
+    Trash
+    PutBack
+    Reveal(std.bytes.Bytes)
+    Peek(std.bytes.Bytes)
+    Compare
+    SaveLook
+    SaveCores
+    Disks
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Resize(f32, f32)
+    Tick
+    /// Look inside a disk or folder.
+    Scan(str)
+    Path(str)
+    ScanPath
+    Pick
+    Rescan
+    Stop
+    Home
+    Point(Option<u32>)
+    PointRest(u32)
+    Open(u32)
+    Up
+    Look(Lens)
+    Show(Tab)
+    Find(str)
+    ClearFind
+    Add(u32)
+    /// Set aside every quick win that can be made again.
+    AddRemade
+    Drop(u32)
+    DropAll
+    AskTrash
+    CancelTrash
+    TrashNow
+    PutBack
+    Dismiss
+    Reveal
+    RevealAt(u32)
+    /// Preview a file without leaving Burl.
+    Peek(u32)
+    PeekPointed
+    CopyPath(u32)
+    Pop(Popup)
+    Unpop
+    ByKind(u64)
+    BySize(u64)
+    ByAge(u64)
+    Unfilter
+    Compare
+    StopCompare
+    /// Set aside every copy but the oldest.
+    AddExtras
+    Wear(Look)
+    Cores(u64)
+    Next(bool)
+    Enter
+    AddPointed
+}
+
+pub struct Note { pub text: str, pub undo: bool = false, pub until_ns: u64 = 0, pub bad: bool = false }
+
+/// One row beside the map. Empty parts fall back to what the item itself says.
+pub struct Row {
+    pub node: u32
+    pub name: str = ""
+    pub sub: str = ""
+    pub amount: str = ""
+    /// Can be made or fetched again.
+    pub remade: bool = false
+    /// Starts a new set, so it's drawn a little apart.
+    pub first: bool = false
+}
+
+/// What a small menu is about, and where its corner goes.
+@derive(Copy, Eq, Show)
+pub enum Popup { Item { node: u32, x: f32, y: f32 }, Kinds, Sizes, Ages }
+
+@derive(Copy, Eq, Show)
+pub enum Look { System, Light, Dark }
+
+/// Narrows a search. Zero means any.
+@derive(Copy, Eq, Show)
+pub struct Filter { pub kind: u64 = 0, pub size: u64 = 0, pub age: u64 = 0 }
+
+pub const SIZE_NAMES: [str; 5] = ["Any size", "Over 10 MB", "Over 100 MB", "Over 1 GB", "Over 10 GB"]
+const SIZE_LEAST: [u64; 5] = [0, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000]
+pub const AGE_NAMES: [str; 6] = ["Any age", "This week", "Over a month", "Over 6 months", "Over a year", "Over 3 years"]
+const AGE_DAYS: [u64; 6] = [0, 7, 30, 180, 365, 1095]
+
+pub struct Scan {
+    pub tree: bdu.Tree
+    pub survey: burl.survey.Survey
+    pub grown: Vec<burl.past.Grown> = []
+    /// When the scan it was compared with was made, or 0, and what the total was then.
+    pub then_s: u64 = 0
+    pub then_bytes: u64 = 0
+    pub unseen: Option<burl.unseen.Unseen> = .None
+}
+
+@derive(Copy)
+pub struct Live { pub files: u64 = 0, pub dirs: u64 = 0, pub bytes: u64 = 0 }
+
+pub struct State {
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    pub home: str = ""
+    pub uid: str = ""
+    /// Burl's own folder, for past sizes and the chosen look.
+    pub data: str = ""
+    pub look: Look = .System
+    /// How many cores a scan may use, or 0 for however many Burl recommends.
+    pub cores: u64 = 0
+    /// How many this computer has.
+    pub has_cores: u64 = 1
+    pub system: burl.theme.Skin = .Night
+    pub skin: burl.theme.Skin = .Night
+    pub clip: Option<str> = .None
+    pub mac: bool = false
+    pub disks: Vec<burl.disks.Disk> = []
+    pub places: Vec<str> = []
+    pub path: str = ""
+    pub now_s: u64 = 0
+
+    pub jobs: Vec<Job> = []
+    /// A job is running, so the window has to keep checking on it.
+    pub busy: bool = false
+    /// Files are on their way to or from the Trash, so the map has to stay as it is.
+    pub moving: bool = false
+    pub pick: bool = false
+    /// The folder being scanned, or `""`.
+    pub scanning: str = ""
+    pub stop: bool = false
+    pub live: Live = Live {}
+    /// Whether `tree` and `survey` hold a finished scan.
+    pub has: bool = false
+    pub tree: bdu.Tree = bdu.Tree.new("/", "/", 0, 0, 0, 0)
+    pub survey: burl.survey.Survey = burl.survey.Survey {}
+    pub grown: Vec<burl.past.Grown> = []
+    pub then_s: u64 = 0
+    pub then_bytes: u64 = 0
+    pub unseen: Option<burl.unseen.Unseen> = .None
+    /// Goes up with every new map, so late results for an old one are dropped.
+    pub gen: u64 = 0
+    pub copies: Vec<burl.copies.Group> = []
+    pub compared: bool = false
+    pub comparing: bool = false
+    pub halt: bool = false
+
+    pub focus: u32 = 0
+    pub segs: Vec<burl.rings.Seg> = []
+    /// Each arc's colour in the last view, so colours glide instead of jumping.
+    pub was: Vec<ui.Color> = []
+    pub warp: burl.rings.Warp = burl.rings.Warp {}
+    /// Counts view changes. The map animates from the last whole number to this one.
+    pub turn: u64 = 0
+    /// The hue each folder on the first ring was given, so clearing one doesn't recolour the rest.
+    pub tints: Map<u64, u16> = Map.new()
+    /// The folder to return to after a rescan.
+    pub back: str = ""
+    pub point: Option<u32> = .None
+    pub point_rest: bool = false
+
+    pub lens: Lens = .Folders
+    pub tab: Tab = .Inside
+    pub find: str = ""
+    pub filter: Filter = Filter {}
+    pub popup: Option<Popup> = .None
+    pub rows: Vec<Row> = []
+    pub hidden: u64 = 0
+
+    pub aside: Vec<u32> = []
+    pub asking: bool = false
+    pub moved: Vec<burl.trash.Moved> = []
+    pub note: Option<Note> = .None
+}
+
+const MAX_ROWS: u64 = 120
+
+pub fn on(mut s: State, move msg: Msg) {
+    if s.moving && msg is .Scan(_) | .ScanPath | .Pick | .Rescan | .Home | .Add(_) | .AddPointed | .AddRemade | .TrashNow | .PutBack { return }
+    let menu = s.popup is .Some(_)
+    if !(msg is .Tick | .Point(_) | .PointRest(_) | .Pop(_)) { s.popup = .None }
+    match move msg {
+        .Resize(w, h) => { s.w = w; s.h = h }
+        .Tick => {}
+        .Scan(p) => begin(mut s, p)
+        .Path(p) => s.path = p
+        .ScanPath => {
+            let p = s.path.trim()
+            if p.starts_with("~") { p = "${s.home}${p[1..p.len()]}" }
+            if p.starts_with("/") { begin(mut s, p) } else if p.len() > 0 { say(mut s, "Type a full path, like ${s.home}/Downloads", true) }
+        }
+        .Pick => s.pick = true
+        .Rescan => if s.has { let p = s.tree.root_path.clone(); let at = s.tree.path_of(burl.tree.id(s.focus)); begin(mut s, p); s.back = at }
+        .Stop => s.stop = true
+        .Home => { close(mut s); s.jobs.push(.Disks) }
+        .Point(n) => { s.point = n; s.point_rest = false }
+        .PointRest(n) => { s.point = .Some(n); s.point_rest = true }
+        .Open(n) => open(mut s, n)
+        .Up => up(mut s)
+        .Look(l) => { keep_colours(mut s, s.focus); s.lens = l; s.warp = burl.rings.Warp {}; s.turn += 1 }
+        .Show(t) => { s.tab = t; s.find = ""; list(mut s) }
+        .Find(q) => { s.find = q; list(mut s) }
+        .ClearFind => if menu { } else if s.asking { s.asking = false } else if searching(s) { s.find = ""; s.filter = Filter {}; list(mut s) } else { s.note = .None }
+        .Add(n) => add(mut s, n)
+        .AddRemade => { for r in s.rows.clone() { if r.remade { add(mut s, r.node) } } }
+        .Drop(n) => { s.aside = [x for x in s.aside if x != n]; s.asking = false }
+        .DropAll => { s.aside.clear(); s.asking = false }
+        .AskTrash => s.asking = s.aside.len() > 0
+        .CancelTrash => s.asking = false
+        .TrashNow => {
+            // The move matters more than a comparison still under way.
+            if s.asking && s.aside.len() > 0 { if s.comparing { s.halt = true }; s.jobs.push(.Trash) }
+            s.asking = false
+        }
+        .PutBack => { s.note = .None; if s.moved.len() > 0 { s.jobs.push(.PutBack) } }
+        .Dismiss => s.note = .None
+        .Reveal => if s.has {
+            let raw = burl.tree.raw_path(s.tree, burl.tree.id(s.point ?? s.focus))
+            s.jobs.push(.Reveal(raw))
+        }
+        .RevealAt(n) => if s.has { s.jobs.push(.Reveal(burl.tree.raw_path(s.tree, burl.tree.id(n)))) }
+        .Peek(n) => if s.has && can_peek(s, n) { s.jobs.push(.Peek(burl.tree.raw_path(s.tree, burl.tree.id(n)))) }
+        .PeekPointed => if s.point is .Some(n) { if can_peek(s, n) { s.jobs.push(.Peek(burl.tree.raw_path(s.tree, burl.tree.id(n)))) } }
+        .CopyPath(n) => if s.has { s.clip = .Some(s.tree.path_of(burl.tree.id(n))) }
+        .Pop(p) => { s.popup = .Some(p); if p is .Item { node, .. } { s.point = .Some(node); s.point_rest = false } }
+        .Unpop => {}
+        .ByKind(k) => { s.filter.kind = k; list(mut s) }
+        .BySize(k) => { s.filter.size = k; list(mut s) }
+        .ByAge(k) => { s.filter.age = k; list(mut s) }
+        .Unfilter => { s.filter = Filter {}; s.find = ""; list(mut s) }
+        .Compare => if s.has && !s.comparing { s.comparing = true; s.halt = false; s.live = Live {}; s.jobs.push(.Compare) }
+        .StopCompare => s.halt = true
+        .AddExtras => for g in s.copies.clone() {
+            let kept = false
+            for n in g.nodes { if gone(s.tree, n) { continue }; if kept { add(mut s, n) } else { kept = true } }
+        }
+        .Cores(n) => {
+            // Choosing the recommended number means following it, even on another computer.
+            s.cores = if n == advised(s) { 0 } else { std.num.max<u64>(1, std.num.min<u64>(n, most_cores(s))) }
+            s.jobs.push(.SaveCores)
+        }
+        .Wear(l) => { s.look = l; dress(mut s); s.jobs.push(.SaveLook) }
+        .Next(down) => step(mut s, down)
+        .Enter => if s.point is .Some(n) { open(mut s, n) }
+        .AddPointed => if s.point is .Some(n) { if !s.point_rest { toggle(mut s, n) } }
+    }
+}
+
+pub fn dress(mut s: State) { s.skin = match s.look { .System => s.system, .Light => .Day, .Dark => .Night } }
+
+/// macOS previews anything. Elsewhere only media and documents are opened, never programs.
+pub fn can_peek(s: State, n: u32) -> bool {
+    let id = burl.tree.id(n)
+    !s.tree.is_dir(id) && (s.mac || burl.kinds.of(s.tree.name_of(id)) < 4)
+}
+
+pub fn searching(s: State) -> bool { s.find.trim().len() > 0 || s.filter != (Filter {}) }
+
+/// The most cores a scan can use: the scanner stops gaining past its own limit.
+pub fn most_cores(s: State) -> u64 { std.num.max<u64>(1, std.num.min<u64>(s.has_cores, walk.MAX_WORKERS)) }
+
+/// How many cores to recommend. All of them: a scan is short, and it takes about the same total work
+/// however many share it.
+pub fn advised(s: State) -> u64 { most_cores(s) }
+
+/// How many the next scan will use.
+pub fn cores(s: State) -> u64 { if s.cores == 0 { advised(s) } else { std.num.min<u64>(s.cores, most_cores(s)) } }
+
+pub fn say(mut s: State, text: str, bad: bool) { s.note = .Some(Note { text: text.clone(), bad }) }
+
+fn begin(mut s: State, path: str) {
+    if s.scanning.len() > 0 { return }
+    let p = path.clone()
+    s.back = ""
+    close(mut s)
+    s.scanning = p.clone()
+    s.stop = false
+    s.live = Live {}
+    s.jobs.push(.Scan(p))
+}
+
+fn close(mut s: State) {
+    s.has = false
+    s.tree = bdu.Tree.new("/", "/", 0, 0, 0, 0)
+    s.survey = burl.survey.Survey {}
+    s.gen += 1
+    s.grown.clear()
+    s.copies.clear()
+    s.compared = false
+    if s.comparing { s.halt = true }
+    s.filter = Filter {}
+    s.unseen = .None
+    s.segs.clear()
+    s.was.clear()
+    s.rows.clear()
+    s.aside.clear()
+    s.moved.clear()
+    s.asking = false
+    s.point = .None
+    s.focus = 0
+    s.find = ""
+    s.tab = .Inside
+    s.note = .None
+}
+
+/// Shows a finished scan.
+pub fn arrive(mut s: State, move sc: Scan) {
+    let Scan { tree, survey, grown, then_s, then_bytes, unseen } = move sc
+    s.grown = move grown
+    s.then_s = then_s
+    s.then_bytes = then_bytes
+    s.unseen = move unseen
+    s.tree = move tree
+    s.survey = move survey
+    s.has = true
+    s.focus = burl.tree.find(s.tree, s.back).raw
+    s.back = ""
+    s.tints = Map.new()
+    s.was.clear()
+    // Opens from a sliver, like a fan.
+    s.warp = burl.rings.Warp { a0: 0.0, scale: 0.02, shift: 0.0 }
+    s.turn += 1
+    rebuild(mut s)
+}
+
+/// Redraws the arcs and rows after the tree or the focus changes.
+pub fn rebuild(mut s: State) {
+    s.segs = if s.has { burl.rings.build(s.tree, burl.tree.id(s.focus)) } else { [] }
+    tint(mut s)
+    list(mut s)
+}
+
+fn tint(mut s: State) {
+    let now: Map<u64, u16> = Map.new()
+    for i in 0..s.segs.len() {
+        let g = s.segs[i]
+        if g.depth > 0 || g.rest { continue }
+        let hue = s.tints.lookup(g.node.to_u64()) ?? s.tints.len().to_u16()
+        s.tints.insert(g.node.to_u64(), hue)
+        now.insert(g.branch.to_u64(), hue)
+    }
+    for i in 0..s.segs.len() {
+        let g = s.segs[i]
+        s.segs[i] = burl.rings.Seg { branch: now.lookup(g.branch.to_u64()) ?? g.branch, ..g }
+    }
+}
+
+fn open(mut s: State, n: u32) {
+    if !s.has { return }
+    let id = burl.tree.id(n)
+    if n == s.focus { return }
+    if !s.tree.is_dir(id) {
+        // A file has nothing inside, so show where it lives instead.
+        let home = burl.tree.parent(s.tree, id).raw
+        if home != s.focus { go(mut s, home) }
+        s.point = .Some(n)
+        s.point_rest = false
+        return
+    }
+    go(mut s, n)
+}
+
+fn up(mut s: State) {
+    if !s.has { return }
+    if s.focus == 0 { return }
+    go(mut s, burl.tree.parent(s.tree, burl.tree.id(s.focus)).raw)
+}
+
+fn go(mut s: State, to: u32) {
+    let from = s.focus
+    let into = arc_of(s.segs, to)
+    keep_colours(mut s, to)
+    s.focus = to
+    s.tints = Map.new()
+    s.point = .None
+    s.point_rest = false
+    s.find = ""
+    s.filter = Filter {}
+    s.tab = .Inside
+    rebuild(mut s)
+    s.warp = if into is .Some(g) { burl.rings.Warp.into(g) }
+        else if arc_of(s.segs, from) is .Some(g) { burl.rings.Warp.out_of(g) }
+        else { burl.rings.Warp { a0: 0.0, scale: 0.02, shift: 0.0 } }
+    s.turn += 1
+}
+
+fn arc_of(segs: Vec<burl.rings.Seg>, n: u32) -> Option<burl.rings.Seg> {
+    for g in segs { if g.node == n && !g.rest { return .Some(g) } }
+    .None
+}
+
+/// Remembers the colours on screen for the arcs the next view shares with this one.
+fn keep_colours(mut s: State, next: u32) {
+    s.was.clear()
+    if !s.has { return }
+    let old: Map<u64, ui.Color> = Map.new()
+    for i in 0..s.segs.len() { let g = s.segs[i]; old.insert(seg_key(g), colour(s, g)) }
+    let next_segs = burl.rings.build(s.tree, burl.tree.id(next))
+    for g in next_segs {
+        s.was.push(old.lookup(seg_key(g)) ?? ui.Color.clear())
+    }
+}
+
+fn seg_key(g: burl.rings.Seg) -> u64 { g.node.to_u64() * 2 + (if g.rest { 1 } else { 0 }) }
+
+/// An arc's colour under the current lens.
+pub fn colour(s: State, g: burl.rings.Seg) -> ui.Color {
+    if g.rest { return s.skin.rest() }
+    if !s.has { return s.skin.rest() }
+    let n = g.node.to_u64()
+    match s.lens {
+        .Folders => {
+            let base = s.skin.hue(g.branch.to_u64())
+            let lift = g.depth.to_f32() * 0.075
+            let c = ui.Color.mix_srgb(base, s.skin.lift(), lift)
+            // Neighbours alternate a little, and files sit back from folders.
+            let dim: f32 = (if g.dir { 0.0 } else { 0.24 }) + (if g.depth > 0 && g.rank % 2 == 1 { 0.10 } else { 0.0 })
+            ui.Color.mix_srgb(c, s.skin.bg(), dim)
+        }
+        .Kinds => ui.Color.mix_srgb(kind_colour(s.skin, s.survey.kind[n].to_u64()), s.skin.bg(), if g.dir { 0.30 } else { 0.0 })
+        .Age => if s.survey.newest[n] == 0 { s.skin.rest() } else { s.skin.age(burl.survey.age_step(s.survey.newest[n].to_u64(), s.now_s)) }
+    }
+}
+
+pub fn kind_colour(skin: burl.theme.Skin, k: u64) -> ui.Color { if k >= 7 { ui.Color.from_rgb(0x71877eu32, 1.0) } else { skin.hue(k) } }
+
+/// The colour beside a row, matching its arc.
+pub fn row_colour(s: State, n: u32) -> ui.Color {
+    if !s.has { return s.skin.rest() }
+    if s.lens is .Folders {
+        if arc_of(s.segs, n) is .Some(g) { return colour(s, g) }
+        return s.skin.rest()
+    }
+    colour(s, burl.rings.Seg { node: n, depth: 0, a0: 0.0, a1: 0.0, branch: 0, rank: 0, dir: s.tree.is_dir(burl.tree.id(n)) })
+}
+
+fn list(mut s: State) {
+    let all = if searching(s) { found(s) } else {
+        match s.tab {
+            .Inside => [Row { node: id.raw } for id in burl.tree.kids(s.tree, burl.tree.id(s.focus))]
+            .Biggest => [Row { node: n, sub: place(s, n) } for n in s.survey.biggest if !gone(s.tree, n)]
+            .Wins => wins(s)
+            .Grew => [Row { node: g.node, sub: grew_note(s, g), amount: "+${burl.text.size(g.by)}" } for g in s.grown if !gone(s.tree, g.node)]
+            .Copies => copies(s)
+        }
+    }
+    s.hidden = all.len().saturating_sub(MAX_ROWS)
+    while all.len() > MAX_ROWS { let _ = all.pop() catch { std.NotFound { .. } => break } }
+    s.rows = move all
+}
+
+/// The folder something is in.
+fn place(s: State, n: u32) -> str { burl.tree.name(s.tree, burl.tree.parent(s.tree, burl.tree.id(n))) }
+
+fn grew_note(s: State, g: burl.past.Grown) -> str {
+    if g.fresh { "New, in ${place(s, g.node)}" } else { "Was ${burl.text.size(s.tree.bytes_of(burl.tree.id(g.node), false).saturating_sub(g.by))}, in ${place(s, g.node)}" }
+}
+
+fn wins(s: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for w in s.survey.wins {
+        if gone(s.tree, w.node) { continue }
+        // Many projects have a folder with this name, so say whose it is.
+        let name = if w.why is .Packages | .Build { "${burl.tree.name(s.tree, burl.tree.id(w.node))} in ${place(s, w.node)}" } else { "" }
+        out.push(Row { node: w.node, name, sub: w.why.label(), remade: w.why.remade() })
+    }
+    out
+}
+
+fn copies(s: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for g in s.copies {
+        let left = [n for n in g.nodes if !gone(s.tree, n)]
+        if left.len() < 2 { continue }
+        for i in 0..left.len() {
+            out.push(Row { node: left[i], sub: if i == 0 { "Oldest, in ${place(s, left[i])}" } else { "Copy in ${place(s, left[i])}" }, first: i == 0 })
+        }
+    }
+    out
+}
+
+/// What setting aside the extra copies would still gain.
+pub fn spare_bytes(s: State) -> u64 {
+    let sum: u64 = 0
+    for g in s.copies {
+        let left: u64 = 0
+        for n in g.nodes { if !gone(s.tree, n) && !covered(s, n) { left += 1 } }
+        if left > 1 { sum += g.size * (left - 1) }
+    }
+    sum
+}
+
+/// Whether `n`, or a folder it's in, is set aside.
+fn covered(s: State, n: u32) -> bool {
+    for x in s.aside { if burl.tree.within(s.tree, burl.tree.id(n), burl.tree.id(x)) { return true } }
+    false
+}
+
+/// Whether `n`, or a folder it's in, has been moved to the Trash.
+pub fn gone(t: bdu.Tree, n: u32) -> bool {
+    let at = burl.tree.id(n)
+    while at != bdu.ROOT_ID {
+        if t.is_deleted(at) { return true }
+        at = burl.tree.parent(t, at)
+    }
+    false
+}
+
+/// Everything that matches the search, biggest first. A filter looks at files only, since a
+/// folder's size and age are made of its files'.
+fn found(s: State) -> Vec<Row> {
+    let t = s.tree
+    let q = s.find.trim()
+    let f = s.filter
+    let narrow = f != (Filter {})
+    let ids: Vec<bdu.NodeId> = []
+    for i in 1..t.nodes.len() {
+        let nd = t.nodes[i]
+        let id = burl.tree.id(i.to_u32())
+        if narrow {
+            if nd.flags.kind() is .Dir || nd.dsize < SIZE_LEAST[f.size] { continue }
+            if f.kind > 0 && s.survey.kind[i].to_u64() != f.kind - 1 { continue }
+            if f.age > 0 {
+                if burl.tree.changed(t, id) == 0 { continue }
+                let old = s.now_s.saturating_sub(burl.tree.changed(t, id).to_u64()) >= AGE_DAYS[f.age] * 86400
+                // The first choice is for what's new, the rest for what's old.
+                if old == (f.age == 1) { continue }
+            }
+        }
+        if q.len() > 0 && !t.names.contains_ci_at(nd.name_off, nd.name_len, q) { continue }
+        if !gone(t, i.to_u32()) { ids.push(id) }
+    }
+    t.sort_ids(mut ids, .Size, .Desc, false)
+    [Row { node: id.raw, sub: "${place(s, id.raw)}, ${burl.text.ago(s.survey.newest[id.raw.to_u64()].to_u64(), s.now_s)}" } for id in ids]
+}
+
+pub fn is_aside(s: State, n: u32) -> bool {
+    for x in s.aside { if x == n { return true } }
+    false
+}
+
+fn toggle(mut s: State, n: u32) {
+    if is_aside(s, n) { s.aside = [x for x in s.aside if x != n] } else { add(mut s, n) }
+}
+
+/// Whether `n` is the only one of its identical copies that would be left.
+fn last_copy(s: State, n: u32) -> bool {
+    if covered(s, n) { return false }
+    for g in s.copies {
+        let mine = false
+        let others: u64 = 0
+        for x in g.nodes { if x == n { mine = true } else if !gone(s.tree, x) && !covered(s, x) { others += 1 } }
+        if mine { return others == 0 }
+    }
+    false
+}
+
+fn add(mut s: State, n: u32) {
+    if !s.has { return }
+    let id = burl.tree.id(n)
+    let name = burl.tree.name(s.tree, id)
+    if n == 0 || burl.trash.protected(s.tree.path_of(id), s.home) {
+        say(mut s, "$name stays where it is: your computer or account needs it", true)
+        return
+    }
+    if last_copy(s, n) {
+        say(mut s, "Keep one copy of $name. The others are already set aside", true)
+        return
+    }
+    for x in s.aside {
+        if burl.tree.within(s.tree, id, burl.tree.id(x)) {
+            let holder = burl.tree.name(s.tree, burl.tree.id(x))
+            if x != n { say(mut s, "$name is already covered by $holder", false) }
+            return
+        }
+    }
+    // A folder replaces anything inside it that was already set aside.
+    let keep: Vec<u32> = []
+    for x in s.aside { if !burl.tree.within(s.tree, burl.tree.id(x), id) { keep.push(x) } }
+    keep.push(n)
+    s.aside = keep
+    s.asking = false
+    s.note = .None
+}
+
+/// How much of the quick wins can be made again and isn't set aside yet.
+pub fn remade_bytes(s: State) -> u64 {
+    let sum: u64 = 0
+    for r in s.rows { if r.remade && !is_aside(s, r.node) { sum += s.tree.bytes_of(burl.tree.id(r.node), false) } }
+    sum
+}
+
+pub fn aside_bytes(s: State) -> u64 {
+    let sum: u64 = 0
+    if s.has { for n in s.aside { sum += s.tree.bytes_of(burl.tree.id(n), false) } }
+    sum
+}
+
+fn step(mut s: State, down: bool) {
+    let n = s.rows.len()
+    if n == 0 { return }
+    let at: Option<u64> = .None
+    for i in 0..n { if s.point == .Some(s.rows[i].node) { at = .Some(i) } }
+    let i = match at {
+        .Some(i) => if down { if i + 1 < n { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0 }
+        .None => if down { 0 } else { n - 1 }
+    }
+    s.point = .Some(s.rows[i].node)
+    s.point_rest = false
+}
+
+/// Takes in a finished comparison, unless the map has changed since it began.
+pub fn compared(mut s: State, move groups: Vec<burl.copies.Group>, gen: u64) {
+    s.comparing = false
+    if gen != s.gen || s.halt { return }
+    s.copies = move groups
+    s.compared = true
+    list(mut s)
+}
+
+/// Takes what reached the Trash out of the map, and says what happened.
+pub fn trashed(mut s: State, move moved: Vec<burl.trash.Moved>, failed: Vec<str>) {
+    let bytes: u64 = 0
+    for m in moved { burl.tree.remove(mut s.tree, burl.tree.id(m.node)); bytes += m.bytes }
+    s.aside.clear()
+    s.point = .None
+    // If the open folder just went, step out to one that's still there.
+    while gone(s.tree, s.focus) { s.focus = burl.tree.parent(s.tree, burl.tree.id(s.focus)).raw }
+    let n = moved.len()
+    let text = if n == 0 { "" } else { "Moved ${burl.text.items(n)} to the Trash. Empty it to free ${burl.text.size(bytes)}." }
+    if failed.len() > 0 {
+        let more = if failed.len() > 1 { " (and ${failed.len() - 1} more)" } else { "" }
+        text = if n == 0 { "Couldn't move ${failed[0]}$more" } else { "$text Couldn't move ${failed[0]}$more" }
+    }
+    s.moved = move moved
+    s.note = .Some(Note { text, undo: n > 0, bad: failed.len() > 0 })
+    settle(mut s)
+}
+
+/// Puts restored items back on the map. `left` are the ones still in the Trash.
+pub fn returned(mut s: State, nodes: Vec<u32>, move left: Vec<burl.trash.Moved>, why: str) {
+    for n in nodes { burl.tree.restore(mut s.tree, burl.tree.id(n)) }
+    let stuck = left.len()
+    s.moved = move left
+    if stuck > 0 { say(mut s, "Put back ${burl.text.items(nodes.len())}. ${burl.text.items(stuck)} stayed in the Trash: $why", true) }
+    else { say(mut s, "Put back ${burl.text.items(nodes.len())}", false) }
+    settle(mut s)
+}
+
+/// Same view, new sizes: the arcs close up in place.
+fn settle(mut s: State) {
+    keep_colours(mut s, s.focus)
+    s.warp = burl.rings.Warp { a0: 0.0, scale: 0.94, shift: 0.0 }
+    s.turn += 1
+    rebuild(mut s)
+}

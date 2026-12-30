@@ -1,0 +1,122 @@
+/// Questions about a finished scan, and the bookkeeping for things moved out of it.
+namespace burl.tree
+
+pub fn id(raw: u32) -> bdu.NodeId { bdu.NodeId { raw } }
+
+/// The items in `dir` that are still there, biggest first.
+pub fn kids(t: bdu.Tree, dir: bdu.NodeId) -> Vec<bdu.NodeId> {
+    let out: Vec<bdu.NodeId> = []
+    if !t.is_dir(dir) { return out }
+    let m = t.dirs[t.nodes[dir.raw.to_u64()].aux.to_u64()]
+    let from = m.child_start.to_u64()
+    for i in from..(from + m.child_len.to_u64()) {
+        let k = t.children[i]
+        if !t.is_deleted(k) { out.push(k) }
+    }
+    t.sort_ids(mut out, .Size, .Desc, false)
+    out
+}
+
+pub fn parent(t: bdu.Tree, n: bdu.NodeId) -> bdu.NodeId { t.nodes[n.raw.to_u64()].parent }
+
+/// When a file last changed, in Unix seconds, or 0 if the scan doesn't say. For a file with several
+/// names the scanner keeps a record number in the same place, which isn't a date.
+pub fn changed(t: bdu.Tree, n: bdu.NodeId) -> u32 {
+    let nd = t.nodes[n.raw.to_u64()]
+    if (nd.flags.bits & bdu.FLAG_HARDLINK) != 0 { 0 } else { nd.aux }
+}
+
+/// Whether `n` is `top` or somewhere inside it.
+pub fn within(t: bdu.Tree, n: bdu.NodeId, top: bdu.NodeId) -> bool {
+    let at = n
+    while at != top {
+        if at == bdu.ROOT_ID { return false }
+        at = parent(t, at)
+    }
+    true
+}
+
+/// Folders from the scan's root down to `n`.
+pub fn trail(t: bdu.Tree, n: bdu.NodeId) -> Vec<bdu.NodeId> {
+    let up: Vec<bdu.NodeId> = [n]
+    let at = n
+    while at != bdu.ROOT_ID { at = parent(t, at); up.push(at) }
+    let out: Vec<bdu.NodeId> = Vec.with_capacity(up.len())
+    for i in 0..up.len() { out.push(up[up.len() - 1 - i]) }
+    out
+}
+
+/// A file or folder's name; the scan's root is shown by its last path part.
+pub fn name(t: bdu.Tree, n: bdu.NodeId) -> str {
+    if n != bdu.ROOT_ID { return t.name_of(n) }
+    if t.root_path == "/" || t.root_path == burl.trash.MAC_DATA { return "This computer" }
+    leaf(t.root_path)
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if parts[i].len() > 0 { return parts[i].clone() }
+    }
+    path.clone()
+}
+
+/// The folder at `path`, or the closest one above it that's still there.
+pub fn find(t: bdu.Tree, path: str) -> bdu.NodeId {
+    let root = t.root_path
+    if path.len() <= root.len() || !path.starts_with(root) { return bdu.ROOT_ID }
+    let at = bdu.ROOT_ID
+    let below = path[root.len()..path.len()].clone()
+    for part in below.split("/") {
+        if part.len() == 0 { continue }
+        let next: Option<bdu.NodeId> = .None
+        for k in kids(t, at) { if t.is_dir(k) && t.name_of(k) == part { next = .Some(k); break } }
+        if next is .Some(k) { at = k } else { break }
+    }
+    at
+}
+
+/// The exact bytes of a path, so names that aren't valid UTF-8 still reach the right file.
+pub fn raw_path(t: bdu.Tree, n: bdu.NodeId) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t.push_path_into(n, mut b)
+    b
+}
+
+/// Takes `n` out of its folders' totals. [[restore]] undoes it.
+pub fn remove(mut t: bdu.Tree, n: bdu.NodeId) {
+    if n == bdu.ROOT_ID || t.is_deleted(n) { return }
+    shift(mut t, n, false)
+}
+
+pub fn restore(mut t: bdu.Tree, n: bdu.NodeId) {
+    if n == bdu.ROOT_ID || !t.is_deleted(n) { return }
+    shift(mut t, n, true)
+}
+
+fn shift(mut t: bdu.Tree, n: bdu.NodeId, back: bool) {
+    let i = n.raw.to_u64()
+    let nd = t.nodes[i]
+    let bits = if back { nd.flags.bits & ~bdu.FLAG_DELETED } else { nd.flags.bits | bdu.FLAG_DELETED }
+    t.nodes[i] = bdu.Node { flags: bdu.ItemFlags { bits }, ..nd }
+    // A folder's own count leaves itself out, but its parents count it.
+    let gone = t.items_of(n) + (if t.is_dir(n) { 1 } else { 0 })
+    let at = nd.parent
+    loop {
+        let p = at.raw.to_u64()
+        let up = t.nodes[p]
+        t.nodes[p] = bdu.Node {
+            dsize: if back { up.dsize + nd.dsize } else { up.dsize.saturating_sub(nd.dsize) }
+            asize: if back { up.asize + nd.asize } else { up.asize.saturating_sub(nd.asize) }
+            ..up
+        }
+        let d = up.aux.to_u64()
+        let had = t.dirs[d].items
+        t.dirs[d].items = if back { had + gone } else { had.saturating_sub(gone) }
+        if at == bdu.ROOT_ID { break }
+        at = up.parent
+    }
+}

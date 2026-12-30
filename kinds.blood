@@ -1,0 +1,42 @@
+/// What a file is, from its name.
+namespace burl.kinds
+
+pub const N: u64 = 8
+pub const NAMES: [str; 8] = ["Video", "Pictures", "Audio", "Documents", "Archives", "Code", "Apps", "Other"]
+
+const VIDEO: str = " mp4 mov mkv avi webm m4v mpg mpeg wmv flv mts braw r3d "
+const PICTURES: str = " jpg jpeg png heic heif gif webp tiff tif raw cr2 cr3 nef arw dng psd psb svg bmp avif ai sketch fig xcf "
+const AUDIO: str = " mp3 wav flac aac m4a ogg opus aif aiff caf logicx band "
+const DOCS: str = " pdf doc docx xls xlsx ppt pptx pages numbers key txt md rtf epub csv odt ods odp tex mbox eml sqlite db "
+const ARCHIVES: str = " zip tar gz tgz bz2 xz zst 7z rar dmg iso img pkg deb rpm qcow2 vdi vmdk sparseimage jar war whl crate pack "
+const CODE: str = " c h cc cpp hpp m mm rs go py js mjs ts tsx jsx java kt swift rb php cs scala sh html css scss json yaml yml toml xml lock map blood wgsl glsl sql ipynb "
+const APPS: str = " exe dll so dylib a o obj lib rlib rmeta wasm app framework class pyc node bin pdb dsym "
+
+/// The part after the last dot, in lower case; `""` when there is none.
+pub fn ext(name: str) -> str {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        let c = name.byte(i)
+        if c == '/' || c == ' ' { return "" }
+        if c == '.' { return std.text.ascii_lower_str(name[(i + 1)..name.len()].clone()) }
+    }
+    ""
+}
+
+/// Index into [[NAMES]].
+pub fn of(name: str) -> u64 {
+    let e = ext(name)
+    if e.len() == 0 {
+        return if name.contains(".so.") { 6 } else { 7 }
+    }
+    let k = " $e "
+    if CODE.contains(k) { return 5 }
+    if VIDEO.contains(k) { return 0 }
+    if PICTURES.contains(k) { return 1 }
+    if AUDIO.contains(k) { return 2 }
+    if DOCS.contains(k) { return 3 }
+    if ARCHIVES.contains(k) { return 4 }
+    if APPS.contains(k) || name.contains(".so.") { return 6 }
+    7
+}

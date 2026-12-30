@@ -1,0 +1,39 @@
+/// The disks a computer has, from `df`.
+namespace burl.disks
+
+@derive(Eq, Show)
+pub struct Disk { pub name: str, pub path: str, pub total: u64, pub used: u64, pub free: u64 }
+
+/// `mac` because volumes there share one pool of space, so a volume's own `Used` leaves out most of
+/// what's on the disk.
+pub fn list(mac: bool) -> Vec<Disk> needs { std.sys.Process } {
+    let cmd = std.sys.Command { args: ["-kP"], timeout_ns: 4_000_000_000, ..std.sys.command("df") }
+    // `df` exits non-zero when any one mount can't be read, but still prints the others.
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    parse(out.stdout, mac)
+}
+
+pub fn parse(text: str, mac: bool) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let cols: Vec<str> = []
+        for part in lines[i].replace("\t", " ").split(" ") { if part.len() > 0 { cols.push(part.clone()) } }
+        if cols.len() < 6 || !cols[0].starts_with("/dev/") { continue }
+        let path = std.text.join(cols[5..cols.len()].to_vec(), " ")
+        if !shown(path) { continue }
+        let total = std.num.parse_u64(cols[1]) ?? 0
+        let own = std.num.parse_u64(cols[2]) ?? 0
+        let free = std.num.parse_u64(cols[3]) ?? 0
+        let used = if mac { total.saturating_sub(free) } else { own }
+        if total < 100_000 { continue }
+        let name = if path == "/" { "This computer" } else { burl.tree.leaf(path) }
+        out.push(Disk { name, path, total: (used + free) * 1024, used: used * 1024, free: free * 1024 })
+    }
+    out
+}
+
+fn shown(path: str) -> bool {
+    path == "/" || path == "/home" || path.starts_with("/Volumes/") || path.starts_with("/media/")
+        || path.starts_with("/mnt/") || path.starts_with("/run/media/")
+}

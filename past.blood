@@ -1,0 +1,116 @@
+/// Remembers how big things were, so the next scan can say what grew. Each scan's sizes go in one
+/// small text file in Burl's own folder; names and sizes only, and nothing leaves the computer.
+namespace burl.past
+
+pub struct Past { pub when_s: u64, pub total: u64, pub sizes: Map<str, u64> }
+
+@derive(Copy, Eq, Show)
+pub struct Grown { pub node: u32, pub by: u64, pub fresh: bool }
+
+const HEAD: str = "burl sizes 1"
+/// Smaller things aren't written down.
+const FLOOR: u64 = 1_000_000
+const LEAST: u64 = 5_000_000
+/// Scans closer together than this share one record, so looking twice in an evening still compares
+/// with yesterday.
+const APART: u64 = 72000
+const KEEP: u64 = 6
+
+fn prefix(root: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(root).view_of())
+    "${std.enc.hex_str(h.finish())[0..16]}-"
+}
+
+/// When each record of `root` was made, newest first.
+fn times(dir: str, root: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let pre = prefix(root)
+    let found = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in found {
+        if !e.name.starts_with(pre) || !e.name.ends_with(".txt") { continue }
+        let at = std.num.parse_u64(e.name[pre.len()..(e.name.len() - 4)]) catch { _ => continue }
+        out.push(at)
+    }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+/// The record to compare with: the newest that isn't from this same sitting, or else the oldest.
+pub fn load(dir: str, root: str, now_s: u64) -> Option<Past> needs { std.sys.Fs } {
+    let all = times(dir, root)
+    if all.len() == 0 { return .None }
+    let when = all[all.len() - 1]
+    for at in all { if now_s >= at + APART { when = at; break } }
+    let text = std.sys.Fs.read_text("$dir/${prefix(root)}$when.txt") catch { _ => return .None }
+    parse(text, when)
+}
+
+pub fn parse(text: str, when_s: u64) -> Option<Past> {
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines[0] != HEAD { return .None }
+    let sizes: Map<str, u64> = Map.new()
+    for i in 1..lines.len() {
+        let l = lines[i]
+        let tab = l.find("\t") ?? { continue }
+        let n = std.num.parse_u64(l[0..tab]) catch { _ => continue }
+        sizes.insert(l[(tab + 1)..l.len()].clone(), n)
+    }
+    let total = sizes.lookup("") ?? 0
+    .Some(Past { when_s, total, sizes })
+}
+
+/// Writes this scan down, unless there's a record from the same sitting already.
+pub fn save(dir: str, t: bdu.Tree, now_s: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = times(dir, t.root_path)
+    if all.len() > 0 && now_s < all[0] + APART { return }
+    let b = ""
+    b.push("$HEAD\n${t.bytes_of(bdu.ROOT_ID, false)}\t\n")
+    write_down(t, bdu.ROOT_ID, "", mut b)
+    std.sys.Fs.make_dir_all(dir)?
+    let pre = prefix(t.root_path)
+    std.sys.write_text("$dir/$pre$now_s.txt", b)?
+    for i in (KEEP - 1)..all.len() { std.sys.Fs.remove("$dir/$pre${all[i]}.txt")? }
+}
+
+fn write_down(t: bdu.Tree, dir: bdu.NodeId, at: str, mut b: str) {
+    for k in burl.tree.kids(t, dir) {
+        let n = t.bytes_of(k, false)
+        if n < FLOOR { break }
+        let name = t.name_of(k)
+        if name.contains("\n") { continue }
+        let path = "$at/$name"
+        b.push("$n\t$path\n")
+        if t.is_dir(k) { write_down(t, k, path, mut b) }
+    }
+}
+
+/// What grew most, each at the deepest folder that still explains the growth.
+pub fn grown(t: bdu.Tree, p: Past) -> Vec<Grown> {
+    let out: Vec<Grown> = []
+    dig(t, p, bdu.ROOT_ID, "", 0, mut out)
+    out.sort_by { a, b => b.by.cmp(a.by) }
+    out
+}
+
+fn dig(t: bdu.Tree, p: Past, dir: bdu.NodeId, at: str, whole: u64, mut out: Vec<Grown>) -> bool {
+    let up: Vec<Grown> = []
+    let sum: u64 = 0
+    for k in burl.tree.kids(t, dir) {
+        let n = t.bytes_of(k, false)
+        if n < LEAST { break }
+        let old = p.sizes.lookup("$at/${t.name_of(k)}")
+        let by = n.saturating_sub(old ?? 0)
+        if by < LEAST { continue }
+        up.push(Grown { node: k.raw, by, fresh: old is .None })
+        sum += by
+    }
+    // Spread too thin to name the parts, so the folder itself is the answer.
+    if dir != bdu.ROOT_ID && sum * 10 < whole * 7 { return false }
+    for g in up {
+        let id = burl.tree.id(g.node)
+        // Something wholly new is one thing, however much is inside it.
+        if g.fresh || !t.is_dir(id) || !dig(t, p, id, "$at/${t.name_of(id)}", g.by, mut out) { out.push(g) }
+    }
+    true
+}

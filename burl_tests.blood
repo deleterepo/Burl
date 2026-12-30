@@ -1,0 +1,174 @@
+namespace burl.tests
+
+test "sizes, counts and shares read naturally" {
+    assert burl.text.size(0) == "0 KB"
+    assert burl.text.size(1) == "1 KB"
+    assert burl.text.size(4_249_000_000) == "4.2 GB"
+    assert burl.text.size(999_600_000) == "1.0 GB"
+    assert burl.text.size(9_960_000) == "10 MB"
+    assert burl.text.count(1_002_030) == "1,002,030"
+    assert burl.text.items(1) == "1 item"
+    assert burl.text.share(1, 1000) == "<1%"
+    assert burl.text.share(1, 3) == "33%"
+}
+
+test "kinds come from the last extension, in any case" {
+    assert burl.kinds.NAMES[burl.kinds.of("Holiday.MOV")] == "Video"
+    assert burl.kinds.NAMES[burl.kinds.of("a.tar.gz")] == "Archives"
+    assert burl.kinds.NAMES[burl.kinds.of("libz.so.1.3")] == "Apps"
+    assert burl.kinds.of(".bashrc") == 7
+    assert burl.kinds.of("Makefile") == 7
+}
+
+const DF: str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda 1000000 200000 700000 23% /\ntmpfs 900000 0 900000 0% /dev/shm\n/dev/disk4s1 2000000 500000 1500000 25% /Volumes/Field Backup\n/dev/vdd 50000 1 1 1% /mnt/tiny\n"
+
+test "disks skip system mounts and keep spaces in names" {
+    let d = burl.disks.parse(DF, false)
+    assert d.len() == 2
+    assert d[0].name == "This computer"
+    assert d[0].used == 200000 * 1024
+    assert d[0].total == 900000 * 1024
+    assert d[1].path == "/Volumes/Field Backup"
+    // On a Mac the volume's own figure leaves out the space its siblings use.
+    assert burl.disks.parse(DF, true)[0].used == 300000 * 1024
+}
+
+/// Scans a real folder of known files, the way the app does.
+fn sample(root: str) -> bdu.Tree needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/web/node_modules/three")?
+    std.sys.Fs.make_dir_all("$root/rust/target")?
+    std.sys.Fs.make_dir_all("$root/plain/target")?
+    std.sys.Fs.make_dir_all("$root/deep/er/still")?
+    std.sys.write_text("$root/web/node_modules/three/three.js", "x".repeat(6_000_000))?
+    std.sys.write_text("$root/rust/Cargo.toml", "x")?
+    std.sys.write_text("$root/rust/target/out.rlib", "x".repeat(7_000_000))?
+    std.sys.write_text("$root/plain/target/photo.jpg", "x".repeat(8_000_000))?
+    std.sys.write_text("$root/deep/er/still/song.flac", "x".repeat(2_000_000))?
+    scan(root)
+}
+
+fn scan(root: str) -> bdu.Tree needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let start = std.perf.now_ns()
+    let plan = walk.compute_fd_plan_reserved(0, 48)
+    let prog = bdu.SlowProgress.new(plan.workers, start, bdu.SLOW_SCAN_INTERVAL_NS, true)
+    let done = std.sync.WaitFlag.new()
+    let (tree, _) = bdu.run_tree_scan_bg<bdu.NoOpenHook>(root, bdu.ScanOpts.default(), start, plan, prog, bdu.NoOpenHook {}, done)
+    std.sync.WaitFlag.close(move done)
+    bdu.SlowProgress.close(move prog)
+    tree
+}
+
+fn find(t: bdu.Tree, name: str) -> bdu.NodeId {
+    for i in 0..t.nodes.len() { if t.name_of(burl.tree.id(i.to_u32())) == name { return burl.tree.id(i.to_u32()) } }
+    bdu.ROOT_ID
+}
+
+test "a real scan: totals, wins, rings, and taking things out and back" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_scan")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        let t = sample(root)?
+        // The survey walks backwards on the strength of this.
+        for i in 1..t.nodes.len() { assert t.nodes[i].parent.raw.to_u64() < i }
+
+        let sv = burl.survey.take(t, 2_000_000_000)
+        assert sv.wins.len() == 2
+        assert t.name_of(burl.tree.id(sv.wins[0].node)) == "target"
+        assert sv.wins[0].why == .Build
+        assert sv.wins[1].why == .Packages
+        assert t.name_of(burl.tree.id(sv.biggest[0])) == "photo.jpg"
+        assert burl.kinds.NAMES[sv.kind[find(t, "deep").raw.to_u64()].to_u64()] == "Audio"
+        assert sv.newest[0] > 0
+
+        let whole = t.bytes_of(bdu.ROOT_ID, false)
+        let items = t.items_of(bdu.ROOT_ID)
+        // The root holds what its children do, plus the children themselves.
+        let sum: u64 = 0
+        for k in burl.tree.kids(t, bdu.ROOT_ID) { sum += t.items_of(k) + (if t.is_dir(k) { 1 } else { 0 }) }
+        assert sum == items
+        let song = find(t, "song.flac")
+        assert burl.tree.trail(t, song).len() == 5
+        assert burl.tree.find(t, "$root/deep/er") == find(t, "er")
+        assert burl.tree.find(t, "$root/deep/gone/x") == find(t, "deep")
+        assert burl.tree.find(t, "/elsewhere") == bdu.ROOT_ID
+        burl.tree.remove(mut t, song)
+        burl.tree.remove(mut t, song)
+        assert whole - t.bytes_of(bdu.ROOT_ID, false) == t.bytes_of(song, false)
+        assert burl.tree.kids(t, find(t, "still")).len() == 0
+        assert t.items_of(bdu.ROOT_ID) == items - 1
+        burl.tree.restore(mut t, song)
+        assert t.items_of(bdu.ROOT_ID) == items
+        assert t.bytes_of(bdu.ROOT_ID, false) == whole
+    }
+}
+
+test "every arc sits inside its folder's arc, and is found under the pointer" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_rings")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        let t = sample(root)?
+        let segs = burl.rings.build(t, bdu.ROOT_ID)
+        assert segs.len() > 8
+        let st = burl.rings.Stage.fit(800.0, 600.0, burl.rings.deep(segs))
+        let turn: f32 = 0.0
+        for i in 0..segs.len() {
+            let g = segs[i]
+            if g.depth == 0 { turn += g.a1 - g.a0 }
+            for j in 0..segs.len() {
+                let up = segs[j]
+                if g.depth > 0 && !g.rest && up.node == burl.tree.parent(t, burl.tree.id(g.node)).raw && !up.rest {
+                    assert g.a0 >= up.a0 - 0.0001 && g.a1 <= up.a1 + 0.0001
+                }
+            }
+            let r = (st.edge(g.depth.to_f32()) + st.edge(g.depth.to_f32() + 1.0)) * 0.5
+            let a = burl.rings.radians((g.a0 + g.a1) * 0.5)
+            assert burl.rings.hit(st, segs, st.cx + r * std.f32.cos(a), st.cy + r * std.f32.sin(a)) == .Arc(i)
+        }
+        assert turn > 0.99 && turn < 1.001
+        assert burl.rings.hit(st, segs, st.cx, st.cy) == .Hub
+        assert burl.rings.hit(st, segs, 1.0, 1.0) == .Nothing
+    }
+}
+
+test "zooming in starts exactly where the folder was" {
+    let g = burl.rings.Seg { node: 4, depth: 1, a0: 0.25, a1: 0.5, branch: 0, rank: 0 }
+    let kid = burl.rings.Seg { node: 5, depth: 0, a0: 0.0, a1: 1.0, branch: 0, rank: 0 }
+    assert burl.rings.Warp.into(g).at(kid, 0.0) == (0.25, 0.5, 2.0)
+    assert burl.rings.Warp.into(g).at(kid, 1.0) == (0.0, 1.0, 0.0)
+    // Going back up, the folder's own arc starts as the full turn it just was.
+    let (a0, a1, d) = burl.rings.Warp.out_of(g).at(g, 0.0)
+    assert a0 == 0.0 && a1 == 1.0 && d == -1.0
+}
+
+test "setting aside a folder swallows what's inside it, and the home folder is refused" {
+    provide { std.sys.SystemFs, std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let root = std.os.temp_dir("/tmp", "burl_aside")?
+        defer { std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        let t = sample(root)?
+        let s = burl.app.State { home: "$root/plain" }
+        let song = find(t, "song.flac")
+        let deep = find(t, "deep")
+        let plain = find(t, "plain")
+        let sv = burl.survey.take(t, 2_000_000_000)
+        burl.app.arrive(mut s, burl.app.Scan { tree: t, survey: sv })
+        burl.app.on(mut s, .Add(song.raw))
+        burl.app.on(mut s, .Add(deep.raw))
+        assert s.aside == [deep.raw]
+        burl.app.on(mut s, .Add(song.raw))
+        assert s.aside == [deep.raw]
+        burl.app.on(mut s, .Add(plain.raw))
+        burl.app.on(mut s, .Add(0))
+        assert s.aside == [deep.raw]
+        // Losing the biggest folder leaves the others their colours.
+        let hue = burl.app.row_colour(s, deep.raw)
+        burl.app.trashed(mut s, [burl.trash.Moved { node: plain.raw, bytes: 1, from: std.path.OsPath.from_str("/a"), to: std.path.OsPath.from_str("/b") }], [])
+        assert burl.app.row_colour(s, deep.raw) == hue
+        burl.app.on(mut s, .Add(deep.raw))
+        // Nothing moves without the second click.
+        burl.app.on(mut s, .TrashNow)
+        assert s.jobs.len() == 0
+        burl.app.on(mut s, .AskTrash)
+        burl.app.on(mut s, .TrashNow)
+        assert s.jobs.len() == 1
+    }
+}

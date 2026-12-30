@@ -1,0 +1,118 @@
+/// Finds files with exactly the same contents.
+namespace burl.copies
+
+pub struct Cand { pub node: u32, pub size: u64, pub raw: std.bytes.Bytes }
+
+/// Files that match byte for byte, oldest first.
+pub struct Group { pub size: u64, pub nodes: Vec<u32> }
+
+pub fn Group.spare(g: Group) -> u64 { g.size * (g.nodes.len() - 1) }
+
+pub const FLOOR: u64 = 1_000_000
+const EDGE: u64 = 65536
+const CHUNK: u64 = 1_048_576
+
+/// Folders that break if one file inside them goes missing, so copies in them are left alone.
+fn sealed(name: str) -> bool {
+    if name == "node_modules" || name == ".git" { return true }
+    match burl.kinds.ext(name) { "app" | "framework" | "photoslibrary" | "bundle" | "lproj" | "xcarchive" => true, _ => false }
+}
+
+/// Files that share their size with at least one other. Only these need reading.
+pub fn candidates(t: bdu.Tree, home: str) -> Vec<Cand> {
+    let files: Vec<bdu.NodeId> = []
+    let sizes: Map<u64, u32> = Map.new()
+    let todo: Vec<bdu.NodeId> = [bdu.ROOT_ID]
+    while todo.len() > 0 {
+        let dir = todo.pop() catch { std.NotFound { .. } => break }
+        for k in burl.tree.kids(t, dir) {
+            if t.bytes_of(k, false) < FLOOR { break }
+            if t.is_dir(k) {
+                if !sealed(t.name_of(k)) { todo.push(k) }
+                continue
+            }
+            let nd = t.nodes[k.raw.to_u64()]
+            if !(nd.flags.kind() is .File) || nd.asize < FLOOR { continue }
+            sizes.insert(nd.asize, (sizes.lookup(nd.asize) ?? 0) + 1)
+            files.push(k)
+        }
+    }
+    let out: Vec<Cand> = []
+    for k in files {
+        let nd = t.nodes[k.raw.to_u64()]
+        if (sizes.lookup(nd.asize) ?? 0) < 2 || burl.trash.protected(t.path_of(k), home) { continue }
+        out.push(Cand { node: k.raw, size: nd.asize, raw: burl.tree.raw_path(t, k) })
+    }
+    out
+}
+
+/// The groups among `cands`, most space to gain first. Files that can't be read are left out.
+/// Counts into `prog`, and stops early if it's cancelled.
+pub fn compare(move cands: Vec<Cand>, prog: bdu.SlowProgress) -> Vec<Group> needs { std.sys.Fs } {
+    let all = move cands
+    all.sort_by { a, b => b.size.cmp(a.size) }
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    while i < all.len() && !bdu.SlowProgress.is_cancelled(prog) {
+        let end = i + 1
+        while end < all.len() && all[end].size == all[i].size { end += 1 }
+        let dated: Vec<(i64, u64)> = []
+        let seen: Map<str, bool> = Map.new()
+        for j in i..end {
+            // Two names for one file take no extra space.
+            let st = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(all[j].raw.view_of())) catch { std.sys.IoError { .. } => continue }
+            if !(st.kind is .File) || st.len != all[j].size { continue }
+            let id = "${st.dev}:${st.inode_hi}:${st.inode}"
+            if st.inode != 0 && seen.lookup(id) is .Some(_) { continue }
+            seen.insert(id, true)
+            dated.push((st.modified.ns, j))
+        }
+        // The oldest is usually the original, so it leads its group.
+        dated.sort_by { a, b => a.0.cmp(b.0) }
+        let run = [d.1 for d in dated]
+        for near in split(all, run, false, prog) {
+            for same in split(all, near, true, prog) {
+                out.push(Group { size: all[i].size, nodes: [all[j].node for j in same] })
+            }
+        }
+        i = end
+    }
+    out.sort_by { a, b => b.spare().cmp(a.spare()) }
+    out
+}
+
+/// Splits `run` into sets of two or more with one digest.
+fn split(all: Vec<Cand>, run: Vec<u64>, whole: bool, prog: bdu.SlowProgress) -> Vec<Vec<u64>> needs { std.sys.Fs } {
+    let sets: Vec<Vec<u64>> = []
+    if run.len() < 2 { return sets }
+    let at: Map<str, u64> = Map.new()
+    for j in run {
+        if bdu.SlowProgress.is_cancelled(prog) { return [] }
+        let d = digest(all[j], whole, prog) catch { std.sys.IoError { .. } => continue }
+        if at.lookup(d) is .Some(k) { sets[k].push(j) } else { at.insert(d, sets.len()); sets.push([j]) }
+    }
+    let out: Vec<Vec<u64>> = []
+    for s in sets { if s.len() > 1 { out.push(s.clone()) } }
+    out
+}
+
+fn digest(c: Cand, whole: bool, prog: bdu.SlowProgress) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(c.raw.view_of()), .ReadNonBlockNoFollow, 0)?
+    let h = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.new()
+    let failed: Option<std.sys.IoError> = .None
+    let at: u64 = 0
+    while at < c.size && !bdu.SlowProgress.is_cancelled(prog) {
+        buf.clear()
+        let want = std.num.min<u64>(if whole { CHUNK } else { EDGE }, c.size - at)
+        let n = std.sys.Fs.read_at(fd, at, want, mut buf) catch { e => { failed = .Some(e); break } }
+        if n == 0 { failed = .Some(std.sys.io_of(std.os.EIO, "")); break }
+        h.update(buf.view_of())
+        prog.scanned_bytes.fetch_add(n, std.sync.Ordering.Relaxed)
+        // A quick look reads only the first and last parts.
+        at = if whole || at > 0 || c.size <= EDGE { at + n } else { std.num.max<u64>(at + n, c.size - std.num.min<u64>(EDGE, c.size)) }
+    }
+    std.sys.Fs.close(move fd)?
+    if failed is .Some(e) { fail e }
+    std.enc.hex_str(h.finish())
+}

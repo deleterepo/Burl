@@ -1,0 +1,217 @@
+/// Moves files to the Trash and back. Burl never deletes anything itself: every move is a rename
+/// on the same disk, so it either happens whole or not at all, and [[put_back]] reverses it.
+namespace burl.trash
+
+@derive(Copy)
+pub enum Style { Mac, Desktop }
+
+pub struct Moved {
+    pub node: u32
+    pub bytes: u64
+    pub from: std.path.OsPath
+    pub to: std.path.OsPath
+    /// The note other Linux desktops read to restore a file.
+    pub note: Option<std.path.OsPath> = .None
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    /// The computer, or the person's account, needs this folder.
+    Protected
+    /// It's gone, or it's no longer the kind of thing that was scanned.
+    Changed
+    /// It's on a disk whose Trash Burl can't use.
+    OtherDisk
+    Denied
+    Failed(str)
+}
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Protected => "your computer needs it"
+        .Changed => "it changed since the scan"
+        .OtherDisk => "its disk has no Trash you can use"
+        .Denied => "you don't have permission to move it"
+        .Failed(why) => why.clone()
+    }
+}
+
+const SYSTEM: [str; 26] = [
+    "/", "/Applications", "/Library", "/Network", "/System", "/Users", "/Volumes", "/bin", "/boot", "/cores",
+    "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/media", "/mnt", "/opt", "/private", "/proc", "/root",
+    "/run", "/sbin", "/sys", "/usr",
+]
+/// Nothing inside these is Burl's to move either.
+const SEALED: [str; 14] = [
+    "/System", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/private/etc", "/proc", "/sbin", "/sys", "/usr", "/run",
+]
+const HOME_PARTS: [str; 14] = [
+    "Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Videos",
+    ".Trash", ".ssh", ".config", ".local", ".gnupg",
+]
+
+fn inside(path: str, top: str) -> bool { path == top || (path.starts_with(top) && path.len() > top.len() && path.byte(top.len()) == '/') }
+
+/// Where macOS keeps everything that isn't part of macOS. `/Users` and the rest are shortcuts to it.
+pub const MAC_DATA: str = "/System/Volumes/Data"
+
+/// Whether `path` is something Burl refuses to move.
+pub fn protected(path: str, home: str) -> bool {
+    if inside(path, MAC_DATA) {
+        return path.len() <= MAC_DATA.len() + 1 || protected(path[MAC_DATA.len()..path.len()].clone(), home)
+    }
+    if !path.starts_with("/") || path == "/var" || path == "/tmp" { return true }
+    for p in SYSTEM { if path == p { return true } }
+    // `/usr/local` belongs to the person, not the system.
+    if !(path.starts_with("/usr/local/") && path.len() > 11) {
+        for p in SEALED { if inside(path, p) { return true } }
+    }
+    if home.len() > 1 {
+        // The home folder, and every folder above it.
+        if inside(home, path) { return true }
+        for p in HOME_PARTS { if path == "$home/$p" { return true } }
+        if inside(path, "$home/.Trash") || inside(path, "$home/.local/share/Trash") || inside("$home/.local/share/Trash", path) { return true }
+    }
+    let parts = path.split("/")
+    // Any disk's Trash.
+    for p in parts { if p == ".Trashes" || p.starts_with(".Trash-") { return true } }
+    // A disk's own top folder.
+    parts.len() == 3 && (parts[1] == "Volumes" || parts[1] == "media" || parts[1] == "mnt")
+}
+
+/// `name`, then `name 2`, `name 3`, until one is free in `dir`.
+fn free_name(dir: std.path.OsPath, name: [u8], notes: Option<std.path.OsPath>) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(name)
+        if n > 1 { b.push_byte(' '); b.push_u64(n) }
+        let taken = std.sys.Fs.exists_os(dir.join(b.view_of()))?
+        if !taken && notes is .Some(d) { taken = std.sys.Fs.exists_os(note_path(d, b.view_of()))? }
+        if !taken { break b }
+        n += 1
+    }
+}
+
+fn note_path(dir: std.path.OsPath, name: [u8]) -> std.path.OsPath {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(name)
+    b.push_str(".trashinfo")
+    dir.join(b.view_of())
+}
+
+/// Percent-encodes a path the way the freedesktop Trash spec wants, leaving `/` alone.
+fn encoded(path: [u8]) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..path.len {
+        if path[i] == '/' {
+            std.url.encode_component_bytes(mut out, path[from..i])
+            out.push("/")
+            from = i + 1
+        }
+    }
+    std.url.encode_component_bytes(mut out, path[from..path.len])
+    out
+}
+
+/// Where one disk's Trash keeps things. `notes` is `None` on a Mac.
+struct Bin { files: str, notes: Option<str> = .None, top: str = "" }
+
+/// The folder a disk is mounted on: the last one up from `dir` that is still on the same disk.
+fn mount_of(dir: str, dev: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = dir.clone()
+    while at != "/" {
+        let up = std.path.parent(at) catch { std.NotFound { .. } => "/" }
+        if std.sys.Fs.stat_os(std.path.OsPath.from_str(up))?.dev != dev { break }
+        at = up
+    }
+    at
+}
+
+/// The Trash for something in `dir`, made if it isn't there yet. Another disk has its own, so
+/// moving there stays a rename.
+fn bin_for(dir: str, home: str, uid: str, style: Style) -> Bin needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let here = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch { std.sys.IoError { .. } => fail Refusal.Changed }
+    let mine = std.sys.Fs.stat_os(std.path.OsPath.from_str(home)) catch { e => fail refusal(e) }
+    if here.dev == mine.dev {
+        if style is .Mac { return Bin { files: "$home/.Trash" } }
+        let base = "$home/.local/share/Trash"
+        std.sys.Fs.make_dir_all("$base/files") catch { e => fail refusal(e) }
+        std.sys.Fs.make_dir_all("$base/info") catch { e => fail refusal(e) }
+        return Bin { files: "$base/files", notes: .Some("$base/info") }
+    }
+    if uid.len() == 0 { fail Refusal.OtherDisk }
+    let top = mount_of(dir, here.dev) catch { e => fail refusal(e) }
+    let root = if top == "/" { "" } else { top }
+    let base = if style is .Mac { "$root/.Trashes/$uid" } else { "$root/.Trash-$uid" }
+    own_dir(base)?
+    if style is .Mac { return Bin { files: base } }
+    own_dir("$base/files")?
+    own_dir("$base/info")?
+    Bin { files: "$base/files", notes: .Some("$base/info"), top }
+}
+
+/// Makes `path` readable only by this person. A link or file already there is refused, since on a
+/// shared disk someone else could have put it there.
+fn own_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let made = try { std.os.mkdir(path, 0o700)?; true } catch { std.os.Errno { code } => { if code != std.os.EEXIST { fail Refusal.OtherDisk }; false } }
+    if made { return }
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail Refusal.OtherDisk }
+    if !(st.kind is .Dir) { fail Refusal.OtherDisk }
+}
+
+/// Moves one item to the Trash. `was_dir` is what the scan saw; `stamp` is the local time as
+/// `YYYY-MM-DDThh:mm:ss`. `uid` names this person's Trash on other disks.
+pub fn send(raw: [u8], node: u32, bytes: u64, was_dir: bool, home: str, uid: str, style: Style, stamp: str) -> Moved needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let from = std.path.OsPath.from_bytes(raw)
+    if protected(from.to_str_lossy(), home) { fail Refusal.Protected }
+    // A link higher up could lead somewhere protected, so judge the folder it really sits in.
+    let up = std.path.parent(from.to_str_lossy()) catch { std.NotFound { .. } => "/" }
+    let real = std.sys.Fs.resolve(up) catch { std.sys.IoError { .. } => fail Refusal.Changed }
+    if protected(std.path.join(real, burl.tree.leaf(from.to_str_lossy())), home) { fail Refusal.Protected }
+    let st = std.sys.Fs.stat_os(from) catch { std.sys.IoError { .. } => fail Refusal.Changed }
+    if (st.kind is .Dir) != was_dir { fail Refusal.Changed }
+    let name = from.file_name() ?? { fail Refusal.Protected }
+    let bin = bin_for(real, home, uid, style)?
+    let files = std.path.OsPath.from_str(bin.files)
+    let notes: Option<std.path.OsPath> = match bin.notes { .Some(d) => .Some(std.path.OsPath.from_str(d)), .None => .None }
+    let leaf = free_name(files, name, notes.clone()) catch { e => fail refusal(e) }
+    let to = files.join(leaf.view_of())
+    let note: Option<std.path.OsPath> = .None
+    if notes is .Some(d) {
+        let n = note_path(d, leaf.view_of())
+        // The spec wants a path from the disk's own top there, and a full path at home.
+        let where_ = if bin.top.len() == 0 { encoded(raw) } else { "${encoded(std.bytes.of_str(below(real, bin.top)).view_of())}${encoded(name)}" }
+        std.sys.Fs.write_os(n, std.bytes.of_str("[Trash Info]\nPath=$where_\nDeletionDate=$stamp\n")) catch { e => fail refusal(e) }
+        note = .Some(n)
+    }
+    std.sys.Fs.rename_os(from, to) catch { e => {
+        if note is .Some(n) { std.sys.Fs.remove_os(n) catch { std.sys.IoError { .. } => {} } }
+        fail refusal(e)
+    } }
+    Moved { node, bytes, from, to, note }
+}
+
+/// `dir` counted from `top`, ending in `/` unless they are the same.
+fn below(dir: str, top: str) -> str {
+    let from = if top == "/" { 1 } else { top.len() + 1 }
+    if dir.len() <= from { "" } else { "${dir[from..dir.len()]}/" }
+}
+
+/// Puts one item back where it was, unless something new has taken its place.
+pub fn put_back(m: Moved) needs { std.sys.Fs } fails { Refusal } {
+    let taken = std.sys.Fs.exists_os(m.from) catch { e => fail refusal(e) }
+    if taken { fail Refusal.Failed("something new is in its old place") }
+    std.sys.Fs.rename_os(m.to, m.from) catch { e => fail refusal(e) }
+    if m.note is .Some(n) { std.sys.Fs.remove_os(n) catch { std.sys.IoError { .. } => {} } }
+}
+
+fn refusal(e: std.sys.IoError) -> Refusal {
+    match e.kind {
+        .NotFound => .Changed
+        .NotPermitted | .Denied => .Denied
+        .Other { code } => if code == std.os.EXDEV { .OtherDisk } else if code == std.os.EROFS { .Denied } else { .Failed(e.kind.message()) }
+        _ => .Failed(e.kind.message())
+    }
+}
