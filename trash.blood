@@ -169,7 +169,9 @@ pub fn send(raw: [u8], node: u32, bytes: u64, was_dir: bool, home: str, uid: str
     // A link higher up could lead somewhere protected, so judge the folder it really sits in.
     let up = std.path.parent(from.to_str_lossy()) catch { std.NotFound { .. } => "/" }
     let real = std.sys.Fs.resolve(up) catch { std.sys.IoError { .. } => fail Refusal.Changed }
-    if protected(std.path.join(real, burl.tree.leaf(from.to_str_lossy())), home) { fail Refusal.Protected }
+    // Home can sit behind a link too, so compare real places with real places.
+    let real_home = std.sys.Fs.resolve(home) catch { std.sys.IoError { .. } => home.clone() }
+    if protected(std.path.join(real, burl.tree.leaf(from.to_str_lossy())), real_home) { fail Refusal.Protected }
     let st = std.sys.Fs.stat_os(from) catch { std.sys.IoError { .. } => fail Refusal.Changed }
     if (st.kind is .Dir) != was_dir { fail Refusal.Changed }
     let name = from.file_name() ?? { fail Refusal.Protected }

@@ -20,7 +20,7 @@ pub fn explain(used: u64, scanned: u64, errors: u64, snaps: u64, mac: bool) -> O
     let why: Vec<str> = []
     if errors > 0 {
         let n = if errors == 1 { "1 folder" } else { "${burl.text.count(errors)} folders" }
-        why.push(if mac { "$n couldn't be read. Giving Burl Full Disk Access shows them." } else { "$n couldn't be read. An administrator could see them." })
+        why.push(if mac { "$n couldn't be read. Full Disk Access shows the ones macOS protects, but not other people's home folders." } else { "$n couldn't be read. An administrator could see them." })
     }
     if snaps > 0 {
         let n = if snaps == 1 { "1 snapshot" } else { "${burl.text.count(snaps)} snapshots" }

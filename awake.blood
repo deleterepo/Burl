@@ -1,0 +1,8 @@
+/// Asks the computer not to slow Burl down while it works in the background. Call both from the
+/// window's own thread.
+namespace burl.awake
+
+pub extern service Awake {
+    fn begin() = "burl_awake_begin"
+    fn end() = "burl_awake_end"
+}

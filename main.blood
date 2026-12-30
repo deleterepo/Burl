@@ -12,7 +12,24 @@ enum Work {
     Compare { cands: Vec<burl.copies.Cand>, gen: u64 }
     Save { file: str, text: str }
     Disks
+    Skin
 }
+
+/// Opens a Quick Look preview and brings it to the front: macOS leaves it behind Burl otherwise.
+/// It can only be raised once it's up, so this keeps trying for a few seconds.
+const QUICK_LOOK: str = """
+(
+  qlmanage -p "$$0" >/dev/null 2>&1 & pid=$$!
+  osascript -l JavaScript -e 'function run(a) {
+    ObjC.import("AppKit")
+    for (let i = 0; i < 40; i++) {
+      const p = $$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]))
+      if (!p.isNil()) { if (p.active) return; p.activateWithOptions(3) }
+      delay(0.1)
+    }
+  }' "$$pid"
+) >/dev/null 2>&1 &
+"""
 
 enum Done {
     Compared { groups: Vec<burl.copies.Group>, gen: u64 }
@@ -20,6 +37,7 @@ enum Done {
     Trashed { moved: Vec<burl.trash.Moved>, failed: Vec<str> }
     Returned { nodes: Vec<u32>, left: Vec<burl.trash.Moved>, why: str }
     Disks { disks: Vec<burl.disks.Disk>, system: burl.theme.Skin }
+    Skin(burl.theme.Skin)
     Nothing
     Failed { why: str }
 }
@@ -30,9 +48,11 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.State) 
         { s, mut sh =>
             sh.window_with(ui.app.MAIN, "Burl", ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.Size.new(1180.0, 760.0), min: .Some(ui.Size.new(920.0, 560.0)) }
+                theme: if s.skin is .Day { .Light } else { .Dark }
             })
             sh.on_change { w => .Resize(w.w, w.h) }
             if s.busy { sh.every("tick", std.time.millis(80), .Tick) }
+            else if s.look is .System { sh.every("skin", std.time.millis(3000), .Glance) }
         },
         { _, s, mut v => burl.view.draw(s, mut v) },
         { mut s, move m, mut _cmds => burl.app.on(mut s, move m) })
@@ -95,7 +115,7 @@ fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s:
         .Peek(raw) => {
             let text = std.path.OsPath.from_bytes(raw.view_of()).to_str() catch { std.Malformed { .. } => return .Failed { why: "Can't open a file whose name isn't valid text" } }
             // The preview stays up on its own, so Burl doesn't wait for it to close.
-            let script = if mac { "qlmanage -p \"$0\" >/dev/null 2>&1 &" } else { "command -v xdg-open >/dev/null || exit 1; xdg-open \"$0\" >/dev/null 2>&1 &" }
+            let script = if mac { QUICK_LOOK } else { "command -v xdg-open >/dev/null || exit 1; xdg-open \"$0\" >/dev/null 2>&1 &" }
             let cmd = std.sys.Command { args: ["-c", script, text.clone()], timeout_ns: 5_000_000_000, ..std.sys.command("/bin/sh") }
             let ok = try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 } } catch { std.sys.IoError { .. } => false }
             if ok { .Nothing } else { .Failed { why: "Couldn't open that file" } }
@@ -106,6 +126,7 @@ fn work(job: Work, home: str, uid: str, data: str, mac: bool, stamp: str, now_s:
             if ok { .Nothing } else { .Failed { why: "Couldn't save that setting for next time" } }
         }
         .Disks => .Disks { disks: burl.disks.list(mac), system: system_skin(mac) }
+        .Skin => .Skin(system_skin(mac))
     }
 }
 
@@ -141,6 +162,7 @@ fn prepare(mut s: burl.app.State, job: burl.app.Job) -> Work needs { std.sys.Fs 
         .PutBack => .PutBack(std.mem.replace(mut s.moved, []))
         .Reveal(raw) => .Reveal(raw.clone())
         .Disks => .Disks
+        .Skin => .Skin
     }
 }
 
@@ -157,6 +179,7 @@ fn finish(mut s: burl.app.State, move d: Done) {
         .Trashed { moved, failed } => burl.app.trashed(mut s, move moved, failed)
         .Returned { nodes, left, why } => burl.app.returned(mut s, nodes, move left, why)
         .Disks { disks, system } => { s.disks = disks; s.system = system; burl.app.dress(mut s) }
+        .Skin(system) => { s.system = system; burl.app.dress(mut s) }
         .Compared { groups, gen } => burl.app.compared(mut s, move groups, gen)
         .Nothing => {}
         .Failed { why } => burl.app.say(mut s, why, true)
@@ -181,7 +204,7 @@ fn flush_clip(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.S
 
 /// Runs one job off the window's thread while the window keeps going. `false` once it's closed.
 fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.State, job: Work) -> bool
-    needs { ui.WindowHost, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { ui.WindowHost, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Fs, std.sys.Process, std.sys.Clock, burl.awake.Awake }
 {
     let (now_s, stamp) = clock()
     s.now_s = now_s
@@ -194,6 +217,8 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
     let data = s.data.clone()
     let mac = s.mac
     s.busy = true
+    let long = job is .Scan(_) | .Compare { .. }
+    if long { burl.awake.Awake.begin() }
     s.moving = job is .Trash(_) | .PutBack(_)
     let open = true
     let got = scope {
@@ -214,6 +239,7 @@ fn run_job(mut r: ui.app.Runner<ui.app.Main, burl.app.Msg>, mut s: burl.app.Stat
     }
     std.sync.WaitFlag.close(move done)
     bdu.SlowProgress.close(move prog)
+    if long { burl.awake.Awake.end() }
     s.busy = false
     s.moving = false
     finish(mut s, move got)
@@ -255,7 +281,7 @@ fn choose(mut s: burl.app.State) needs { ui.desktop.Host } {
 pub fn main() -> u8 {
     provide {
         ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live
-        std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live
+        std.os.Libc, std.os.FdAtSys, walk.DarwinBulkSys, std.tasks.PoolTasks, ui.desktop.DesktopSys, ui.desktop.Host.Live, burl.awake.Awake
     } {
         let s = start(std.sys.Env.var("HOME") ?? "/", std.os.args())
         let r = ui.app.Runner.open<ui.app.Main, burl.app.Msg>()

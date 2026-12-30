@@ -18,12 +18,15 @@ pub enum Job {
     SaveLook
     SaveCores
     Disks
+    /// See whether the computer has switched between light and dark.
+    Skin
 }
 
 @derive(Eq, Show)
 pub enum Msg {
     Resize(f32, f32)
     Tick
+    Glance
     /// Look inside a disk or folder.
     Scan(str)
     Path(str)
@@ -195,10 +198,11 @@ const MAX_ROWS: u64 = 120
 pub fn on(mut s: State, move msg: Msg) {
     if s.moving && msg is .Scan(_) | .ScanPath | .Pick | .Rescan | .Home | .Add(_) | .AddPointed | .AddRemade | .TrashNow | .PutBack { return }
     let menu = s.popup is .Some(_)
-    if !(msg is .Tick | .Point(_) | .PointRest(_) | .Pop(_)) { s.popup = .None }
+    if !(msg is .Tick | .Glance | .Point(_) | .PointRest(_) | .Pop(_)) { s.popup = .None }
     match move msg {
         .Resize(w, h) => { s.w = w; s.h = h }
         .Tick => {}
+        .Glance => if s.look is .System && !s.busy && s.jobs.len() == 0 { s.jobs.push(.Skin) }
         .Scan(p) => begin(mut s, p)
         .Path(p) => s.path = p
         .ScanPath => {

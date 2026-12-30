@@ -3,6 +3,8 @@ namespace burl.view
 
 const PANEL_W: f32 = 380.0
 const BAR_H: f32 = 56.0
+/// Room for the window's own close, minimise and zoom buttons, which sit over the bar on a Mac.
+const MAC_BUTTONS_W: f32 = 84.0
 const TRAY_H: f32 = 64.0
 const ROW_H: f32 = 40.0
 const CHIP_W: f32 = 114.0
@@ -310,7 +312,7 @@ fn keys(mut v: ui.View<burl.app.Msg>) {
 }
 
 fn bar(s: burl.app.State, mut v: ui.View<burl.app.Msg>) {
-    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 6.0, pad: ui.Insets { left: if s.mac { MAC_BUTTONS_W } else { 16.0 }, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
         v.button_styled("disks", "‹ Disks", quiet(mut v, s.skin), .Home)
         v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
         crumbs(s, mut v)
@@ -363,14 +365,19 @@ fn stage(s: burl.app.State, t: f32, w: f32, h: f32, mut v: ui.View<burl.app.Msg>
         v.stack("map", ui.Box { w: .Fixed(w), h: .Fixed(mh) }) { mut v =>
             let st = burl.rings.Stage.fit(w, mh, deep)
             // One canvas holds 256 strokes, so a busy map is spread over several.
-            let per: u64 = 250
             let at: u64 = 0
             while at < s.segs.len() {
                 let from = at
-                v.canvas("m$from", ui.Size.new(w, mh)) { mut c, _ =>
-                    for i in from..std.num.min<u64>(from + per, s.segs.len()) { arc(s, st, t, i, mut c) }
+                let strokes: u64 = 0
+                while at < s.segs.len() {
+                    let (a0, a1, _) = s.warp.at(s.segs[at], t)
+                    let n = burl.rings.pieces(a1 - a0)
+                    if strokes + n > 250 { break }
+                    strokes += n
+                    at += 1
                 }
-                at += per
+                let to = at
+                v.canvas("m$from", ui.Size.new(w, mh)) { mut c, _ => for i in from..to { arc(s, st, t, i, mut c) } }
             }
             v.canvas("mark", ui.Size.new(w, mh)) { mut c, _ => if t > 0.98 { mark(s, st, mut c) } }
             hub(s, st, w, mh, mut v)
@@ -432,7 +439,7 @@ fn arc(s: burl.app.State, st: burl.rings.Stage, t: f32, i: u64, mut c: ui.canvas
     let ink = burl.app.colour(s, g)
     if t < 1.0 && i < s.was.len() {
         let old = s.was[i]
-        ink = if old.a > 0.5 { ui.Color.mix_srgb(old, ink, t) } else { ink.with_alpha(t) }
+        ink = if old.a > 0.5 { ui.Color.mix_srgb(old, ink, t) } else { ui.Color.mix_srgb(s.skin.bg(), ink, t) }
     }
     if s.point is .Some(p) {
         let on = (p == g.node && s.point_rest == g.rest) || (!s.point_rest && !g.rest && burl.tree.within(s.tree, burl.tree.id(g.node), burl.tree.id(p)))
@@ -440,7 +447,20 @@ fn arc(s: burl.app.State, st: burl.rings.Stage, t: f32, i: u64, mut c: ui.canvas
         else { ink = ui.Color.mix_srgb(ink, s.skin.bg(), 0.34) }
     }
     let whole = a1 - a0 > 0.9995
-    c.arc(ui.canvas.Pt.new(st.cx, st.cy), r, burl.rings.radians(if whole { a0 } else { a0 + gap }), burl.rings.radians(if whole { a1 } else { a1 - gap }), ui.canvas.StrokeStyle { width: r1 - r0, ink })
+    let from = if whole { a0 } else { a0 + gap }
+    let to = if whole { a1 } else { a1 - gap }
+    // `c.arc` makes the graphics chip visit the whole circle for every arc, however thin, which is
+    // slow with hundreds of them. A short curve only costs the space around it.
+    let n = burl.rings.pieces(a1 - a0)
+    let step = (to - from) / n.to_f32()
+    // Each piece runs a little under the next, so no line shows where they meet.
+    let lap = 0.6 / (r * 6.2831855)
+    for k in 0..n {
+        let b0 = from + step * k.to_f32()
+        let b1 = if k + 1 < n { b0 + step + lap } else if whole { to + lap } else { to }
+        let (p0, mid, p1) = burl.rings.curve(st, r, b0, b1)
+        c.quad_bezier(p0, mid, p1, ui.canvas.StrokeStyle { width: r1 - r0, ink })
+    }
 }
 
 /// A bright rim over whatever is set aside, so it's easy to see what's going.

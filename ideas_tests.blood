@@ -126,7 +126,7 @@ test "hidden space is only mentioned when there's a real gap" {
     let u = burl.unseen.explain(500 * gb, 440 * gb, 3, 2, true) ?? { assert false; return }
     assert u.bytes == 60 * gb
     assert u.reasons.len() == 3
-    assert u.reasons[0] == "3 folders couldn't be read. Giving Burl Full Disk Access shows them."
+    assert u.reasons[0] == "3 folders couldn't be read. Full Disk Access shows the ones macOS protects, but not other people's home folders."
     assert u.reasons[1].starts_with("2 snapshots of this disk")
     assert burl.unseen.count_snapshots("Snapshots for disk /:\ncom.apple.TimeMachine.2026-01-02-030405.local\ncom.apple.TimeMachine.2026-01-03-030405.local\n") == 2
 }
@@ -157,4 +157,16 @@ test "cores: recommended by default, and always within what the computer has" {
     s.cores = 20
     s.has_cores = 4
     assert burl.app.cores(s) == 4
+}
+
+test "light and dark are only checked when Burl follows the computer" {
+    let s = burl.app.State {}
+    burl.app.on(mut s, .Glance)
+    assert s.jobs.len() == 1
+    // One look at a time is enough.
+    burl.app.on(mut s, .Glance)
+    assert s.jobs.len() == 1
+    let fixed = burl.app.State { look: .Dark }
+    burl.app.on(mut fixed, .Glance)
+    assert fixed.jobs.len() == 0
 }
